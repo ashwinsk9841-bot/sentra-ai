@@ -39,13 +39,25 @@ FRONTEND = APP / "frontend"
 PUBLIC_PORT = int(os.environ.get("PORT") or 3000)
 API_PORT = int(os.environ.get("SENTRA_API_PORT") or 8000)
 BIND = "0.0.0.0"
-API_URL = f"http://127.0.0.1:{API_PORT}"
+API_BIND = "127.0.0.1"
+API_URL = f"http://{API_BIND}:{API_PORT}"
 STARTUP_TIMEOUT_S = 300
 
 # Keep the local SQLite/Chroma store off the read-only app code path. Render
-# mounts a persistent disk here when one is attached.
+# mounts a persistent disk here when one is attached. Fall back to the image's
+# writable data directory if that mount is not writable by the app user.
 os.environ.setdefault("SENTINEL_DATA_DIR", str(APP / "data"))
-Path(os.environ["SENTINEL_DATA_DIR"]).mkdir(parents=True, exist_ok=True)
+data_dir = Path(os.environ["SENTINEL_DATA_DIR"])
+try:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    probe = data_dir / ".write_test"
+    probe.write_text("ok", encoding="utf-8")
+    probe.unlink()
+except OSError as exc:
+    print(f"[sentra] WARNING: data directory {data_dir} is not writable: {exc}", flush=True)
+    data_dir = APP / "data"
+    os.environ["SENTINEL_DATA_DIR"] = str(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
 
 _COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -171,16 +183,16 @@ def main() -> int:
     signal.signal(signal.SIGTERM, supervisor.request_stop)
     signal.signal(signal.SIGINT, supervisor.request_stop)
 
-    info(f"data directory: {os.environ['SENTINEL_DATA_DIR']}")
+    info(f"data directory: {data_dir}")
     info(f"public port: {PUBLIC_PORT} (this is the only published port)")
-    info(f"internal API port: {API_PORT} (loopback only)")
+    info(f"internal API port: {API_PORT} ({API_BIND}, loopback only)")
 
     # --- Backend: internal only ------------------------------------------- #
     backend = supervisor.spawn(
         "backend",
         [
             sys.executable, "-m", "uvicorn", "sentinel.api.server:app",
-            "--host", BIND, "--port", str(API_PORT),
+            "--host", API_BIND, "--port", str(API_PORT),
             "--timeout-keep-alive", "65",
             "--no-access-log",
         ],
@@ -194,7 +206,7 @@ def main() -> int:
             fail(f"backend exited early with code {backend.returncode}")
         supervisor.request_stop()
         return 1
-    ok(f"backend healthy on {BIND}:{API_PORT} (internal)")
+    ok(f"backend healthy on {API_BIND}:{API_PORT} (internal)")
 
     # --- Frontend: the single public listener ------------------------------ #
     frontend = supervisor.spawn(

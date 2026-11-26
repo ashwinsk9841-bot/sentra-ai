@@ -50,11 +50,8 @@ services:
       # Internal FastAPI port. Never published; used only inside the container.
       - key: SENTRA_API_PORT
         value: "8000"
-      # Server-side only. Not NEXT_PUBLIC_, so it is never inlined into the
-      # browser bundle. Inside one container the backend IS loopback, and the
-      # browser never sees this value because the proxy runs on the server.
-      - key: SENTRA_API_URL
-        value: "http://127.0.0.1:8000"
+      # SENTRA_API_URL is computed by scripts/docker_start.py from
+      # SENTRA_API_PORT and is set only in the Next.js server process.
 
       # --- Persistence: Supabase (production) ----------------------------- #
       # Paste from your Supabase project settings. Values matching "your-*"
