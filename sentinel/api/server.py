@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import os
+import re
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -42,6 +43,7 @@ from fastapi.responses import JSONResponse as _JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from sentinel.database.repository import json_safe
+from sentinel.exceptions import ConfigurationError, DatabaseError
 
 from .ingest import app as _agent_ingest_app
 
@@ -165,6 +167,19 @@ def _error_response(
         status_code=status_code,
         headers={"X-Error-Id": correlation_id, "X-Request-Id": correlation_id},
     )
+
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"),
+    re.compile(r"\b(?:sk-|sb_secret_)[A-Za-z0-9_\-]+"),
+)
+
+
+def _safe_error_detail(exc: Exception) -> str:
+    text = str(exc).splitlines()[0] if str(exc) else ""
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    return f"{type(exc).__name__}: {text}"[:500]
 
 
 @asynccontextmanager
@@ -337,7 +352,14 @@ def create_app() -> FastAPI:
                 correlation_id,
                 _traceback_text(exc),
             )
-            return _error_response(correlation_id, status_code=503, message="Service not ready")
+            detail: dict[str, Any] = {"status": "not_ready", "healthy": False}
+            if isinstance(exc, (DatabaseError, ConfigurationError)):
+                detail["error"] = _safe_error_detail(exc)
+            return JSONResponse(
+                {"ok": False, "error": "Service not ready", "data": detail},
+                status_code=503,
+                headers={"X-Error-Id": correlation_id, "X-Request-Id": correlation_id},
+            )
         health = data.get("health") if isinstance(data, dict) else None
         blocking_checks: list[dict[str, Any]] = []
         if isinstance(health, dict):

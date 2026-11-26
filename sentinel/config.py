@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 from .exceptions import ConfigurationError
 
@@ -80,6 +81,36 @@ def _is_placeholder_url(text: str) -> bool:
         label in _PLACEHOLDER_HOST_LABELS
         for label in re.split(r"[.\-]", authority.lower())
     )
+
+_SUPABASE_SERVICE_PATHS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("rest", "v1"),
+        ("auth", "v1"),
+        ("storage", "v1"),
+        ("functions", "v1"),
+    }
+)
+
+
+def sanitize_supabase_url(value: Any) -> str | None:
+    token = sanitize(value)
+    if token is None:
+        return None
+    try:
+        parts = urlsplit(token)
+    except ValueError:
+        return token
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return token
+    segments = [segment for segment in parts.path.split("/") if segment]
+    while (
+        len(segments) >= 2
+        and (segments[-2].lower(), segments[-1].lower()) in _SUPABASE_SERVICE_PATHS
+    ):
+        segments = segments[:-2]
+    path = f"/{'/'.join(segments)}" if segments else ""
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
 
 _TRUE_TOKENS: Final[frozenset[str]] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_TOKENS: Final[frozenset[str]] = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -424,7 +455,7 @@ def build_settings(overrides: Mapping[str, Any] | None = None) -> Settings:
     llm_timeout_s = _lookup_float("LLM_TIMEOUT_S", 45.0, low=5.0, high=300.0)
     embedding_timeout_s = _lookup_float("EMBEDDING_TIMEOUT_S", llm_timeout_s, low=5.0, high=300.0)
     settings = Settings(
-        supabase_url=_lookup("SUPABASE_URL"),
+        supabase_url=sanitize_supabase_url(_lookup("SUPABASE_URL")),
         supabase_key=_lookup("SUPABASE_KEY") or _lookup("SUPABASE_ANON_KEY"),
         supabase_service_key=_lookup("SUPABASE_SERVICE_KEY"),
         llm_api_key=_lookup("LLM_API_KEY") or _lookup("OPENAI_API_KEY"),

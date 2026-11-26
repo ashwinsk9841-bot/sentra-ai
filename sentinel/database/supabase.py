@@ -15,6 +15,7 @@ from typing import Any
 
 import pandas as pd
 
+from ..config import sanitize_supabase_url
 from ..constants import ALERT_STATUS_NEW
 from ..exceptions import ConfigurationError, DatabaseError, DeviceNotAuthorizedError
 from ..logger import get_logger
@@ -79,14 +80,15 @@ class SupabaseRepository(SentinelRepository):
         schema: str = "public",
         chunk_batch: int = 500,
     ) -> None:
-        if not url or not key:
+        project_url = sanitize_supabase_url(url) or url
+        if not project_url or not key:
             raise ConfigurationError(
                 "Supabase credentials are incomplete.",
                 hint="Set both SUPABASE_URL and SUPABASE_KEY.",
             )
-        self.url = url
+        self.url = project_url
         self.schema = schema
-        self._cache_key = f"supabase:{url}:{schema}"
+        self._cache_key = f"supabase:{project_url}:{schema}"
         self.chunk_batch = max(1, chunk_batch)
         self._service_key = service_key
         self._client: Any | None = None
@@ -122,7 +124,14 @@ class SupabaseRepository(SentinelRepository):
         try:
             response = builder.execute()
         except Exception as exc:
-            raise DatabaseError(f"Supabase request failed ({what}): {exc}") from exc
+            detail = str(exc)
+            if "PGRST125" in detail:
+                raise DatabaseError(
+                    f"Supabase request failed ({what}): invalid REST path (PGRST125). "
+                    "Set SUPABASE_URL to the project root, for example "
+                    "https://<project>.supabase.co, not the /rest/v1 endpoint."
+                ) from exc
+            raise DatabaseError(f"Supabase request failed ({what}): {detail}") from exc
         log.debug("supabase %s %.2fms", what, (time.perf_counter() - started) * 1000)
         error = getattr(response, "error", None)
         if error:
@@ -197,9 +206,10 @@ class SupabaseRepository(SentinelRepository):
                 failures.append(f"{table}: {exc}")
         if failures:
             raise DatabaseError(
-                "Supabase schema is not ready. Apply "
-                "sentinel/database/migrations/001_supabase_core.sql in the project referenced by "
-                "SUPABASE_URL, confirm SUPABASE_SERVICE_KEY is the service_role key, then run "
+                "Supabase schema is not ready. Set SUPABASE_URL to the project root, apply "
+                "sentinel/database/migrations/001_supabase_core.sql and "
+                "sentinel/database/migrations/002_rls_hardening.sql in that project, confirm "
+                "SUPABASE_SERVICE_KEY is the service_role key, then run "
                 "notify pgrst, 'reload schema'. Problems: " + "; ".join(failures)
             ) from first_error
         self._schema_ready = True

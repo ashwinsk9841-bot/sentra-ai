@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sentinel.api import serve
 from sentinel.api import server as server_module
 from sentinel.api.server import JSONResponse, app, create_app
+from sentinel.exceptions import DatabaseError
 
 # The product contract: these paths and methods must always exist.
 REQUIRED_ROUTES: list[tuple[str, str]] = [
@@ -219,6 +220,33 @@ def test_ready_handles_health_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     response = TestClient(create_app()).get("/api/ready")
     assert response.status_code == 503
     assert "readiness-secret" not in response.text
+
+
+def test_ready_reports_database_failure_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(qs: Any, body: Any) -> Any:
+        raise DatabaseError("Supabase request failed: PGRST125 invalid REST path")
+
+    monkeypatch.setattr(server_module, "get_health", boom)
+    response = TestClient(create_app()).get("/api/ready")
+    assert response.status_code == 503
+    assert response.json()["data"]["error"].startswith("DatabaseError:")
+    assert "PGRST125" in response.text
+
+
+def test_ready_redacts_database_error_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(qs: Any, body: Any) -> Any:
+        raise DatabaseError("failed with eyJabc.def.ghi and sk-secret123")
+
+    monkeypatch.setattr(server_module, "get_health", boom)
+    response = TestClient(create_app()).get("/api/ready")
+    assert response.status_code == 503
+    assert "eyJabc.def.ghi" not in response.text
+    assert "sk-secret123" not in response.text
+    assert "[REDACTED]" in response.text
 
 
 def test_handler_error_is_sanitized_and_correlated(

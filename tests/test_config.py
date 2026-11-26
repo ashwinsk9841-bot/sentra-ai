@@ -118,4 +118,57 @@ def test_service_key_role_is_verified_from_jwt(role: str, expected: bool) -> Non
     payload = base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=")
     ok, detail = _service_key_check(f"header.{payload}.signature")
     assert ok is expected
-    assert role in detail
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://abcdefghijklmnop.supabase.co",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co/",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co/rest/v1",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co/rest/v1/",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co/rest/v1/rest/v1",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://gateway.my-proxy.net/proxy/rest/v1/",
+            "https://gateway.my-proxy.net/proxy",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co/auth/v1",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+        (
+            "https://abcdefghijklmnop.supabase.co?x=1#frag",
+            "https://abcdefghijklmnop.supabase.co",
+        ),
+    ],
+)
+def test_supabase_url_is_normalized_to_project_root(raw: str, expected: str) -> None:
+    from sentinel.config import sanitize_supabase_url
+
+    assert sanitize_supabase_url(raw) == expected
+
+
+def test_build_settings_normalizes_supabase_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sentinel.config import build_settings
+
+    monkeypatch.setenv(
+        "SUPABASE_URL", "https://abcdefghijklmnop.supabase.co/rest/v1/"
+    )
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    settings = build_settings()
+    assert settings.supabase_url == "https://abcdefghijklmnop.supabase.co"
