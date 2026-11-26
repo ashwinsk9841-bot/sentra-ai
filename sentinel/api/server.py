@@ -169,11 +169,7 @@ def _error_response(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Warm the service graph once so the first request is not slow."""
-    try:
-        services()
-    except Exception:  # pragma: no cover - surfaced per-request instead
-        pass
+    """Keep startup independent of database readiness."""
     yield
 
 
@@ -452,26 +448,8 @@ def create_app() -> FastAPI:
 
     @app.get("/health", include_in_schema=False)
     def liveness() -> dict[str, Any]:
-        """Liveness/readiness probe for the platform (Render/Railway/Fly).
-
-        Always answers 200 so the process is not killed while a dependency is
-        briefly unavailable; the payload reports whether the store is actually
-        connected so a deploy can assert on it.
-        """
-        try:
-            backend = services()["repo"].health()
-            payload = {
-                "ok": True,
-                "status": "healthy" if backend.connected else "degraded",
-                "store": backend.name,
-                "mode": backend.mode,
-                "latency_ms": round(float(backend.latency_ms), 2),
-            }
-            if backend.error:
-                payload["error"] = backend.error
-        except Exception as exc:  # pragma: no cover - defensive
-            payload = {"ok": True, "status": "degraded", "error": f"{type(exc).__name__}: {exc}"}
-        return payload
+        """Immediate process liveness probe; dependencies are checked by /api/ready."""
+        return {"ok": True, "status": "live"}
 
     # The agent ingest API (``POST /api/v1/ingest`` and
     # ``POST /api/v1/devices/register``) belongs to the same origin as the

@@ -146,11 +146,11 @@ COPY scripts/docker_start.py /app/scripts/docker_start.py
 
 # Writable locations: the local SQLite/Chroma fallback store and the telemetry
 # data directory. SENTINEL_DATA_DIR points here by default.
-RUN mkdir -p /app/data /app/frontend/.next \
- && groupadd --system sentra \
- && useradd --system --gid sentra --home-dir /app --shell /usr/sbin/nologin sentra \
- && chown -R sentra:sentra /app/data /app/frontend/.next \
- && chmod +x /app/scripts/docker_start.py
+RUN mkdir -p /app/data /var/data /app/frontend/.next \
+  && groupadd --system sentra \
+  && useradd --system --gid sentra --home-dir /app --shell /usr/sbin/nologin sentra \
+  && chown -R sentra:sentra /app/data /var/data /app/frontend/.next \
+  && chmod +x /app/scripts/docker_start.py
 
 # `next start` serves as PID 1's child; the supervisor in docker_start.py owns
 # both processes and forwards termination to them, so the platform's SIGTERM
@@ -161,7 +161,7 @@ STOPSIGNAL SIGTERM
 # docker_start.py binds exactly that. Only Next.js is published; the FastAPI
 # port is internal to this container and never reachable from outside.
 
-USER sentra
+USER root
 
 # Confirms the public port is serving. /api/live is a lightweight end-to-end check:
 # it is served by Next.js and forwarded to FastAPI by the existing proxy.

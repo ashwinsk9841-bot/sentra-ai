@@ -33,9 +33,9 @@ services:
     # which starts both processes. CMD is overridable from the dashboard if needed.
 
     # --- Health ------------------------------------------------------------ #
-    # /api/ready verifies the whole chain (public port -> proxy -> backend) and
-    # reports degraded dependencies. /api/live is used by the container HEALTHCHECK.
-    healthCheckPath: /api/ready
+    # /api/live verifies the whole chain (public port -> proxy -> backend) without
+    # database access. /api/ready remains the separate database readiness check.
+    healthCheckPath: /api/live
     maxShutdownDelaySeconds: 60
 
     # --- Environment ------------------------------------------------------- #
