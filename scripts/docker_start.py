@@ -40,6 +40,7 @@ PUBLIC_PORT = int(os.environ.get("PORT") or 3000)
 API_PORT = int(os.environ.get("SENTRA_API_PORT") or 8000)
 BIND = "0.0.0.0"
 API_URL = f"http://127.0.0.1:{API_PORT}"
+STARTUP_TIMEOUT_S = 300
 
 # Keep the local SQLite/Chroma store off the read-only app code path. Render
 # mounts a persistent disk here when one is attached.
@@ -77,9 +78,13 @@ def npm_exe() -> str:
     return exe
 
 
-def wait_for_health(url: str, timeout: float) -> bool:
+def wait_for_health(
+    url: str, timeout: float, process: subprocess.Popen[bytes] | None = None
+) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            return False
         try:
             with urllib.request.urlopen(url, timeout=5) as response:
                 if response.status == 200:
@@ -183,8 +188,8 @@ def main() -> int:
         env=dict(os.environ),
     )
 
-    if not wait_for_health(f"{API_URL}/health", timeout=180):
-        fail(f"backend did not answer /health on {API_URL} within 180s")
+    if not wait_for_health(f"{API_URL}/health", timeout=STARTUP_TIMEOUT_S, process=backend):
+        fail(f"backend did not answer /health on {API_URL} within {STARTUP_TIMEOUT_S}s")
         if backend.poll() is not None:
             fail(f"backend exited early with code {backend.returncode}")
         supervisor.request_stop()
@@ -192,7 +197,7 @@ def main() -> int:
     ok(f"backend healthy on {BIND}:{API_PORT} (internal)")
 
     # --- Frontend: the single public listener ------------------------------ #
-    supervisor.spawn(
+    frontend = supervisor.spawn(
         "frontend",
         [npm_exe(), "run", "start", "--", "-H", BIND, "-p", str(PUBLIC_PORT)],
         cwd=FRONTEND,
@@ -211,19 +216,28 @@ def main() -> int:
             time.sleep(1.0)
             if supervisor._stopping:
                 break
-            for child in supervisor.alive():
-                if child.poll() is not None:
-                    fail(
-                        f"{supervisor._labels.get(child.pid, 'process')} exited "
-                        f"with code {child.returncode}"
-                    )
-                    exit_code = child.returncode or 1
-            if not supervisor.alive():
+            for child in list(supervisor._children):
+                code = child.poll()
+                if code is None:
+                    continue
+                label = supervisor._labels.get(child.pid, "process")
+                fail(f"{label} exited with code {code}")
+                exit_code = code or 1
+                if not supervisor._stopping:
+                    for sibling in supervisor.alive():
+                        if sibling is not child:
+                            supervisor._terminate_tree(sibling)
+                    supervisor._stopping = True
+                break
+            if exit_code != 0 and not supervisor.alive():
+                break
+            if supervisor._stopping and not supervisor.alive():
                 break
     except KeyboardInterrupt:
         supervisor.request_stop()
     finally:
-        supervisor.request_stop()
+        if supervisor.alive():
+            supervisor.request_stop()
 
     ok("stopped")
     return exit_code

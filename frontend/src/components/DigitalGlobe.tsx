@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 
 interface GlobeProps {
   size?: number;
@@ -13,20 +13,7 @@ interface GlobeProps {
  * cost, and it stays crisp on any display.
  */
 export function DigitalGlobe({ size = 300, className = '' }: GlobeProps) {
-  const [t, setT] = useState(0);
-
-  useEffect(() => {
-    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduce) return;
-    let raf = 0;
-    const start = performance.now();
-    const tick = (now: number) => {
-      setT((now - start) / 1000);
-      raf = window.requestAnimationFrame(tick);
-    };
-    raf = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(raf);
-  }, []);
+  const nodeRefs = useRef<(SVGCircleElement | null)[]>([]);
 
   const cx = 150;
   const cy = 150;
@@ -62,6 +49,26 @@ export function DigitalGlobe({ size = 300, className = '' }: GlobeProps) {
 
   const latitudes = [-60, -30, 0, 30, 60];
   const longitudes = [-60, -30, 0, 30, 60];
+
+  useEffect(() => {
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce) return;
+    let raf = 0;
+    const start = performance.now();
+    const tick = (now: number) => {
+      const elapsed = (now - start) / 1000;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const element = nodeRefs.current[i];
+        if (element) {
+          const pulse = 0.45 + 0.55 * Math.abs(Math.sin(elapsed * 0.9 + nodes[i].phase));
+          element.setAttribute('opacity', pulse.toFixed(3));
+        }
+      }
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(raf);
+  }, [nodes]);
 
   return (
     <svg
@@ -193,20 +200,20 @@ export function DigitalGlobe({ size = 300, className = '' }: GlobeProps) {
       </g>
 
       {/* Surface nodes with a travelling pulse */}
-      {nodes.map((node, i) => {
-        const pulse = 0.45 + 0.55 * Math.abs(Math.sin(t * 0.9 + node.phase));
-        return (
-          <circle
-            key={`n${i}`}
-            cx={node.x}
-            cy={node.y}
-            r={node.size}
-            fill="#00D9FF"
-            opacity={pulse}
-            filter="url(#globe-glow)"
-          />
-        );
-      })}
+      {nodes.map((node, i) => (
+        <circle
+          key={`n${i}`}
+          ref={(element) => {
+            nodeRefs.current[i] = element;
+          }}
+          cx={node.x}
+          cy={node.y}
+          r={node.size}
+          fill="#00D9FF"
+          opacity={(0.45 + 0.55 * Math.abs(Math.sin(node.phase))).toFixed(3)}
+          filter="url(#globe-glow)"
+        />
+      ))}
 
       {/* Rotating scan sweep */}
       <g style={{ transformOrigin: `${cx}px ${cy}px`, animation: 'spinSlow 12s linear infinite' }}>

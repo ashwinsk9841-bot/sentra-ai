@@ -25,6 +25,7 @@ import logging
 import math
 import traceback
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -41,8 +42,12 @@ from ..services import (
     MonitoringService,
     NotificationService,
 )
+from ..services.monitoring import bind_device_context, reset_device_context
 
 LOG = logging.getLogger("sentinel.api")
+_overview_context: ContextVar[dict[str, Any] | None] = ContextVar(
+    "sentinel_overview_context", default=None
+)
 
 #: Windows understood by the services, mapped to their label.
 WINDOW_LABELS: dict[str, str] = {
@@ -226,7 +231,10 @@ def build_risk(mon: Any, device: str | None, window: str) -> dict[str, Any]:
     frame = mon.risk_events(device, window=window, limit=500)
     fallback: list[dict[str, Any]] = []
     if len(frame) == 0:
-        overview_risk = (mon.overview(device, window=window) or {}).get("risk") or {}
+        overview = _overview_context.get()
+        if overview is None:
+            overview = mon.overview(device, window=window) or {}
+        overview_risk = overview.get("risk") or {}
         fallback = overview_risk.get("drivers") or []
         return {
             "score": overview_risk.get("score"),
@@ -344,96 +352,107 @@ def build_dashboard(qs: dict[str, list[str]]) -> dict[str, Any]:
     mon, ana, notify = svc["mon"], svc["analytics"], svc["notify"]
     device = _resolve_device((qs.get("device") or [None])[0])
     window = _window(qs, default="1h")
+    device_token, _ = bind_device_context()
+    try:
+        health = mon.health()
+        totals = (health.get("counts") if isinstance(health, dict) else None) or mon.counts()
+        if device is None:
+            return {
+                "device": None,
+                "window": window,
+                "window_label": WINDOW_LABELS[window],
+                "empty": True,
+                "health": health,
+                "counts": totals,
+            }
 
-    if device is None:
-        return {
-            "device": None,
-            "window": window,
-            "window_label": WINDOW_LABELS[window],
-            "empty": True,
-            "health": mon.health(),
-            "counts": mon.counts(),
-        }
-
-    overview = mon.overview(device, window=window) or {}
-    latest = overview.get("latest") or {}
-    network = build_network(mon, device, window)
-    net_latest = network.get("latest") or {}
-    counts = overview.get("counts") or {}
-    risk = build_risk(mon, device, window)
-
-    anomalies = _records(mon.anomalies(device, window=window, limit=50))
-    alerts = _records(mon.alerts(device, window=window, limit=50))
-
-    # The device summary is used for the hero device card.
-    device_row = mon.device(device) or {}
-    meta = device_row.get("meta") or {}
-    if isinstance(meta, str):
+        device_row = mon.device(device) or {}
+        overview = mon.overview(device, window=window) or {}
+        overview_token = _overview_context.set(overview)
         try:
-            meta = json.loads(meta)
-        except (TypeError, ValueError):
-            meta = {}
+            latest = overview.get("latest") or {}
+            network = build_network(mon, device, window)
+            net_latest = network.get("latest") or {}
+            overview_counts = overview.get("counts") or {}
+            risk = build_risk(mon, device, window)
 
-    uptime_seconds = latest.get("uptime_seconds")
-    series = build_series(mon, device, window)
-    # Real agents report uptime; when it is absent, fall back to how long this
-    # device has actually been reporting telemetry for.
-    monitored_seconds = None
-    stamps = series.get("ts") or build_series(mon, device, "7d").get("ts") or []
-    if stamps:
-        try:
-            first = datetime.fromisoformat(str(stamps[0]))
-            last = datetime.fromisoformat(str(stamps[-1]))
-            monitored_seconds = (last - first).total_seconds()
-        except (TypeError, ValueError):
+            anomalies = _records(mon.anomalies(device, window=window, limit=50))
+            alerts = _records(mon.alerts(device, window=window, limit=50))
+
+            meta = device_row.get("meta") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except (TypeError, ValueError):
+                    meta = {}
+
+            uptime_seconds = latest.get("uptime_seconds")
+            series = build_series(mon, device, window)
+            stamps = series.get("ts") or []
+            if not stamps:
+                fallback = mon.system_metrics(device, window="7d", limit=3000)
+                if fallback is not None and len(fallback) and "ts" in fallback.columns:
+                    stamps = [_iso(v) for v in fallback["ts"]]
             monitored_seconds = None
-    return {
-        "empty": False,
-        "window": window,
-        "window_label": WINDOW_LABELS[window],
-        "generated_at": _iso(datetime.now(timezone.utc)),
-        "device": {
-            "device_id": device_row.get("device_id") or device,
-            "name": device_row.get("name") or device,
-            "status": device_row.get("status"),
-            "os_name": device_row.get("os_name"),
-            "os_version": device_row.get("os_version"),
-            "hostname": device_row.get("hostname"),
-            "arch": device_row.get("arch"),
-            "agent_version": device_row.get("agent_version"),
-            "last_seen": _iso(device_row.get("last_seen")),
-            "risk_score": device_row.get("risk_score"),
-            "demo": bool(meta.get("demo") or meta.get("synthetic")),
-            "scenario": meta.get("scenario"),
-        },
-        "latest": json_safe(latest),
-        "metric_labels": overview.get("metric_labels") or {},
-        "metric_units": overview.get("metric_units") or {},
-        "counts": json_safe(counts),
-        "severity_breakdown": json_safe(overview.get("severity_breakdown") or {}),
-        "risk": risk,
-        "series": series,
-        "network": network,
-        "anomalies": anomalies,
-        "alerts": alerts,
-        "timeline": build_timeline(svc, device, 12),
-        "unread": notify.unread_count(device),
-        "model": json_safe(overview.get("model") or {}),
-        "health": mon.health(),
-        "totals": mon.counts(),
-        "demo": svc["demo"].describe(),
-        "uptime_seconds": uptime_seconds,
-        "monitored_seconds": monitored_seconds,
-        "net_activity_mbps": (
-            None
-            if net_latest.get("sent_mbps") is None and net_latest.get("recv_mbps") is None
-            else round(
-                float(net_latest.get("sent_mbps") or 0) + float(net_latest.get("recv_mbps") or 0),
-                3,
-            )
-        ),
-        "reliability": json_safe(ana.reliability(device, window="7d")),
-    }
+            if stamps:
+                try:
+                    first = datetime.fromisoformat(str(stamps[0]))
+                    last = datetime.fromisoformat(str(stamps[-1]))
+                    monitored_seconds = (last - first).total_seconds()
+                except (TypeError, ValueError):
+                    monitored_seconds = None
+            return {
+                "empty": False,
+                "window": window,
+                "window_label": WINDOW_LABELS[window],
+                "generated_at": _iso(datetime.now(timezone.utc)),
+                "device": {
+                    "device_id": device_row.get("device_id") or device,
+                    "name": device_row.get("name") or device,
+                    "status": device_row.get("status"),
+                    "os_name": device_row.get("os_name"),
+                    "os_version": device_row.get("os_version"),
+                    "hostname": device_row.get("hostname"),
+                    "arch": device_row.get("arch"),
+                    "agent_version": device_row.get("agent_version"),
+                    "last_seen": _iso(device_row.get("last_seen")),
+                    "risk_score": device_row.get("risk_score"),
+                    "demo": bool(meta.get("demo") or meta.get("synthetic")),
+                    "scenario": meta.get("scenario"),
+                },
+                "latest": json_safe(latest),
+                "metric_labels": overview.get("metric_labels") or {},
+                "metric_units": overview.get("metric_units") or {},
+                "counts": json_safe(overview_counts),
+                "severity_breakdown": json_safe(overview.get("severity_breakdown") or {}),
+                "risk": risk,
+                "series": series,
+                "network": network,
+                "anomalies": anomalies,
+                "alerts": alerts,
+                "timeline": build_timeline(svc, device, 12),
+                "unread": notify.unread_count(device),
+                "model": json_safe(overview.get("model") or {}),
+                "health": health,
+                "totals": totals,
+                "demo": svc["demo"].describe(),
+                "uptime_seconds": uptime_seconds,
+                "monitored_seconds": monitored_seconds,
+                "net_activity_mbps": (
+                    None
+                    if net_latest.get("sent_mbps") is None and net_latest.get("recv_mbps") is None
+                    else round(
+                        float(net_latest.get("sent_mbps") or 0)
+                        + float(net_latest.get("recv_mbps") or 0),
+                        3,
+                    )
+                ),
+                "reliability": json_safe(ana.reliability(device, window="7d")),
+            }
+        finally:
+            _overview_context.reset(overview_token)
+    finally:
+        reset_device_context(device_token)
 
 
 # --------------------------------------------------------------------------- #
@@ -774,7 +793,10 @@ def post_demo_seed(qs: dict[str, list[str]], body: dict[str, Any]) -> Any:
 
 
 def post_demo_clear(qs: dict[str, list[str]], body: dict[str, Any]) -> Any:
-    return json_safe(services()["demo"].clear())
+    svc = services()
+    result = svc["demo"].clear()
+    svc["mon"].refresh_device_labels()
+    return json_safe(result)
 
 
 def post_pairing_code(qs: dict[str, list[str]], body: dict[str, Any]) -> Any:

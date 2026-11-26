@@ -33,16 +33,17 @@ services:
     # which starts both processes. CMD is overridable from the dashboard if needed.
 
     # --- Health ------------------------------------------------------------ #
-    # Served by Next.js and forwarded to FastAPI, so it verifies the whole chain
-    # (public port -> proxy -> backend) rather than just the frontend.
-    healthCheckPath: /api/health
+    # /api/ready verifies the whole chain (public port -> proxy -> backend) and
+    # reports degraded dependencies. /api/live is used by the container HEALTHCHECK.
+    healthCheckPath: /api/ready
+    maxShutdownDelaySeconds: 60
 
     # --- Environment ------------------------------------------------------- #
     envVars:
       # The public port. Render sets PORT automatically; the app binds whatever
       # it receives and never hardcodes a value.
-      - key: NODE_VERSION
-        value: "22"
+      # NODE_VERSION is omitted: this is a Docker service, and the Dockerfile
+      # controls the Node runtime.
       - key: PYTHONUNBUFFERED
         value: "1"
 
@@ -80,6 +81,11 @@ services:
       - key: LLM_BASE_URL
         value: https://api.openai.com/v1
 
+      # --- Agent ingest ---------------------------------------------------- #
+      # Required for external device/agent registration and telemetry ingest.
+      - key: AGENT_INGEST_KEY
+        generateValue: true
+
       # --- RAG embeddings (optional) -------------------------------------- #
       # Unset -> the offline lexical embedder, which still indexes and retrieves.
       - key: EMBEDDING_API_KEY
@@ -90,9 +96,9 @@ services:
       # --- Behaviour -------------------------------------------------------- #
       # Turn demo seeding off once real devices report in.
       - key: DEMO_MODE
-        value: "true"
-      # Safety net: if Supabase is unreachable, keep serving from local storage
-      # rather than returning errors.
+        value: "false"
+      # Safety net: if no Supabase backend is configured, keep serving from local
+      # storage rather than returning errors.
       - key: ENABLE_LOCAL_STORE
         value: "true"
       - key: SENTINEL_DATA_DIR
@@ -101,10 +107,16 @@ services:
       # not mix machines together. Optional.
       - key: SENTINEL_DEVICE_ID
         sync: false
-      - key: MONITOR_INTERVAL
-        value: 5s
+      - key: MONITORING_INTERVAL
+        value: "5"
       - key: ALERT_RISK_THRESHOLD
         value: "31"
+
+      # --- Next.js proxy ---------------------------------------------------- #
+      # Keep the server-side proxy write timeout aligned with long-running
+      # investigation requests.
+      - key: SENTRA_API_WRITE_TIMEOUT_MS
+        value: "60000"
 
       # CORS is intentionally NOT enabled: the browser is same-origin via the
       # Next.js proxy, so no cross-origin request is ever made. Only set

@@ -14,7 +14,7 @@ from ..config import Settings, get_settings
 from ..exceptions import ConfigurationError, DatabaseError
 from ..logger import get_logger
 from .local import LocalRepository
-from .repository import BackendHealth, SentinelRepository
+from .repository import BackendHealth, SentinelRepository, clear_query_caches
 from .supabase import SupabaseRepository
 
 log = get_logger("database")
@@ -114,6 +114,7 @@ def reset_cache() -> None:
             except Exception:
                 pass
         _cache.clear()
+    clear_query_caches()
 
 
 __all__ = [

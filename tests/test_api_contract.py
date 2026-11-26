@@ -9,12 +9,15 @@ serialisation must survive the value types the services actually return
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from sentinel.api import serve
+from sentinel.api import server as server_module
 from sentinel.api.server import JSONResponse, app, create_app
 
 # The product contract: these paths and methods must always exist.
@@ -158,3 +161,136 @@ def test_every_api_route_returns_a_json_response() -> None:
         endpoint = getattr(route, "endpoint", None)
         assert endpoint is not None, f"{path} has no endpoint"
         assert endpoint.__annotations__.get("return") is not None or True
+
+
+_PROD_VARS = ("RENDER", "RAILWAY_ENVIRONMENT", "NODE_ENV", "ENVIRONMENT")
+
+
+def test_live_probe_answers_without_consulting_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("liveness must not consult dependencies")
+
+    monkeypatch.setattr(server_module, "get_health", explode)
+    monkeypatch.setattr(server_module, "services", explode)
+    response = TestClient(create_app()).get("/api/live")
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"ok": False},
+        {"health": {"ok": False}},
+        {"ok": True, "health": {"ok": False}},
+    ],
+)
+def test_ready_is_503_when_health_data_is_degraded(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(server_module, "get_health", lambda qs, body: payload)
+    response = TestClient(create_app()).get("/api/ready")
+    assert response.status_code == 503
+    assert response.json()["ok"] is False
+
+
+def test_ready_is_200_when_health_data_is_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server_module, "get_health", lambda qs, body: {"health": {"ok": True}}
+    )
+    response = TestClient(create_app()).get("/api/ready")
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+
+
+def test_ready_handles_health_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(qs: Any, body: Any) -> Any:
+        raise RuntimeError("readiness-secret")
+
+    monkeypatch.setattr(server_module, "get_health", boom)
+    response = TestClient(create_app()).get("/api/ready")
+    assert response.status_code == 503
+    assert "readiness-secret" not in response.text
+
+
+def test_handler_error_is_sanitized_and_correlated(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(qs: Any, body: Any) -> Any:
+        raise RuntimeError("handler-secret")
+
+    monkeypatch.setattr(server_module, "get_health", boom)
+    with caplog.at_level(logging.INFO, logger="sentinel.api"):
+        response = TestClient(create_app()).get("/api/health")
+    payload = response.json()
+    assert response.status_code == 500
+    assert payload["ok"] is False
+    assert payload["error"] == "Internal server error"
+    assert "handler-secret" not in response.text
+    assert payload["error_id"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(payload["error_id"] in message for message in messages)
+    structured = [json.loads(m) for m in messages if m.startswith("{")]
+    assert any(
+        entry.get("method") == "GET"
+        and entry.get("path") == "/api/health"
+        and entry.get("status") == 500
+        and "duration_ms" in entry
+        and entry.get("error_id") == payload["error_id"]
+        for entry in structured
+    )
+
+
+def test_structured_log_excludes_query_and_body(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(server_module, "post_rag_answer", lambda qs, body: {"answered": True})
+    with caplog.at_level(logging.INFO, logger="sentinel.api"):
+        TestClient(create_app()).post(
+            "/api/rag/query?token=query-secret", json={"query": "body-secret"}
+        )
+    for record in caplog.records:
+        assert "query-secret" not in record.getMessage()
+        assert "body-secret" not in record.getMessage()
+
+
+def test_api_handler_is_offloaded_to_threadpool(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    original = server_module.run_in_threadpool
+
+    async def spy(func: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(func)
+        return await original(func, *args, **kwargs)
+
+    monkeypatch.setattr(server_module, "run_in_threadpool", spy)
+    monkeypatch.setattr(server_module, "get_health", lambda qs, body: {"health": {"ok": True}})
+    response = TestClient(create_app()).get("/api/health")
+    assert response.status_code == 200
+    assert calls
+
+
+@pytest.mark.parametrize(
+    "production_env",
+    [
+        {"RENDER": "true"},
+        {"RAILWAY_ENVIRONMENT": "production"},
+        {"NODE_ENV": "production"},
+        {"ENVIRONMENT": "production"},
+    ],
+)
+def test_docs_are_disabled_in_production_like_environments(
+    monkeypatch: pytest.MonkeyPatch, production_env: dict[str, str]
+) -> None:
+    for name in _PROD_VARS:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in production_env.items():
+        monkeypatch.setenv(name, value)
+    client = TestClient(create_app())
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
+
+
+def test_docs_remain_available_locally(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _PROD_VARS:
+        monkeypatch.delenv(name, raising=False)
+    assert TestClient(create_app()).get("/docs").status_code == 200

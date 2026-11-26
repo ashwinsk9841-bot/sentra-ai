@@ -22,7 +22,7 @@ from ..constants import DEFAULT_TOP_K, SUPPORTED_DOC_EXTENSIONS
 from ..exceptions import EmbeddingError, IngestionError
 from ..logger import get_logger
 from .chunking import Chunk, chunk_document, estimate_tokens
-from .embeddings import EmbeddingProvider, describe_provider, get_embedder
+from .embeddings import EmbeddingProvider, describe_provider, embed_texts, get_embedder
 from .ingestion import ParsedDocument, guess_title, parse_bytes
 from .retriever import RetrievedChunk, Retriever
 
@@ -221,7 +221,7 @@ class RagPipeline:
                 raise IngestionError(f"'{filename}' could not be split into retrievable chunks.")
             stages.append(f"chunked ({len(chunks)} chunk(s))")
 
-            vectors = self.embedder.embed([c.content for c in chunks])
+            vectors = embed_texts(self.embedder, [c.content for c in chunks])
             stages.append(f"embedded ({getattr(self.embedder, 'dimension', vectors.shape[1])}d)")
 
             self._persist_chunks(resolved_id, chunks, vectors)
@@ -294,6 +294,7 @@ class RagPipeline:
                 }
             ]
         )
+        self.retriever.invalidate()
         return report
 
     def ingest_path(self, path: str, *, source: str = "AGENT_LOG") -> IngestionReport:
@@ -415,7 +416,7 @@ class RagPipeline:
     # ------------------------------------------------------------------ #
     def stats(self) -> dict[str, Any]:
         documents = self.repo.list_documents()
-        index = self.retriever.index_stats()
+        index = self.retriever.index_stats(documents=documents)
         provider = describe_provider(self.embedder)
         return {
             "documents": int(len(documents)),

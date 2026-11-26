@@ -14,7 +14,7 @@ import pandas as pd
 
 from ..config import Settings, get_settings
 from ..constants import CORE_METRICS, METRIC_LABELS, METRIC_UNITS
-from ..database.repository import SentinelRepository
+from ..database.repository import SentinelRepository, parse_dt
 from ..logger import get_logger
 from .monitoring import MonitoringService
 
@@ -28,6 +28,9 @@ WINDOWS = {
     "24h": 1440,
     "7d": 10080,
 }
+
+RELIABILITY_SUMMARY_LIMIT = 200000
+RELIABILITY_FALLBACK_LIMIT = 20000
 
 
 class AnalyticsService:
@@ -210,9 +213,6 @@ class AnalyticsService:
         since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
         risk = self.repo.fetch_risk_events(device_id=target, since=since, limit=20000)
         alerts = self.repo.fetch_alerts(device_id=target, since=since, limit=20000)
-        metrics = self.repo.fetch_system_metrics(
-            device_id=target, since=since, limit=200000
-        )
         device = self.service.device(target) or {}
 
         total = int(len(risk))
@@ -226,14 +226,17 @@ class AnalyticsService:
         # 0.3% and look like a broken agent rather than "it has only been up for
         # half an hour".
         measured_minutes = float(minutes)
-        if not metrics.empty and "ts" in metrics.columns:
-            observed = metrics["ts"]
-            span = (observed.max() - observed.min()).total_seconds() / 60.0
+        received, first_ts, last_ts, limited = self._metric_window_summary(target, since)
+        if first_ts is not None and last_ts is not None:
+            span = (last_ts - first_ts).total_seconds() / 60.0
             if span > 0:
                 measured_minutes = min(measured_minutes, span + interval_s / 60.0)
         expected = int(measured_minutes * 60 / interval_s)
-        received = int(len(metrics))
-        coverage = round(min(100.0, 100.0 * received / expected), 2) if expected else None
+        coverage = (
+            round(min(100.0, 100.0 * received / expected), 2)
+            if expected and not limited
+            else None
+        )
 
         return {
             "window": window,
@@ -254,6 +257,36 @@ class AnalyticsService:
             "last_seen": _iso(device.get("last_seen")),
             "device_status": device.get("status"),
         }
+
+    def _metric_window_summary(
+        self, target: str | None, since: datetime
+    ) -> tuple[int, Any, Any, bool]:
+        summariser = getattr(self.repo, "system_metrics_summary", None)
+        if callable(summariser):
+            try:
+                summary = summariser(device_id=target, since=since, limit=RELIABILITY_SUMMARY_LIMIT)
+            except Exception as exc:
+                log.debug("Metric window summary unavailable: %s", exc)
+                summary = None
+            if summary is not None:
+                received = int(summary.get("received") or 0)
+                return (
+                    received,
+                    _summary_time(summary.get("first_ts")),
+                    _summary_time(summary.get("last_ts")),
+                    received >= RELIABILITY_SUMMARY_LIMIT,
+                )
+        metrics = self.repo.fetch_system_metrics(
+            device_id=target, since=since, limit=RELIABILITY_FALLBACK_LIMIT
+        )
+        if metrics.empty or "ts" not in metrics.columns:
+            return 0, None, None, False
+        return (
+            int(len(metrics)),
+            metrics["ts"].min(),
+            metrics["ts"].max(),
+            int(len(metrics)) >= RELIABILITY_FALLBACK_LIMIT,
+        )
 
     # ------------------------------------------------------------------ #
     def rag_usage(self, *, limit: int = 200) -> dict[str, Any]:
@@ -337,6 +370,12 @@ def _count_where(frame: pd.DataFrame, column: str, value: str) -> int:
     if frame.empty or column not in frame.columns:
         return 0
     return int((frame[column] == value).sum())
+
+
+def _summary_time(value: Any) -> Any:
+    if value is None or hasattr(value, "total_seconds"):
+        return value
+    return parse_dt(value)
 
 
 def _iso(value: Any) -> Any:

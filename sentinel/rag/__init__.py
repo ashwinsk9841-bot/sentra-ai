@@ -8,6 +8,7 @@ from .embeddings import (
     HashingEmbedder,
     RemoteEmbedder,
     describe_provider,
+    embed_texts,
     get_embedder,
 )
 from .ingestion import ParsedDocument, parse_bytes, parse_path
@@ -33,6 +34,7 @@ __all__ = [
     "chunk_document",
     "chunk_text",
     "describe_provider",
+    "embed_texts",
     "estimate_tokens",
     "get_embedder",
     "get_vector_store",

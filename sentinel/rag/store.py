@@ -17,6 +17,7 @@ be regenerated from ``document_chunks.embedding``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import threading
@@ -92,6 +93,10 @@ class VectorStore:
 
     def count(self, document_id: str | None = None) -> int:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def existing_hashes(self, ids: Sequence[str]) -> dict[str, str | None]:
+        """Content hashes of ids already indexed; empty means unknown."""
+        return {}
 
     def reset(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError
@@ -235,6 +240,15 @@ class NumpyVectorStore(VectorStore):
                 return len(self._ids)
             return sum(1 for doc in self._doc_ids if doc == document_id)
 
+    def existing_hashes(self, ids: Sequence[str]) -> dict[str, str | None]:
+        with self._lock:
+            metadata = dict(zip(self._ids, self._metadata))
+        return {
+            identifier: dict(metadata[identifier] or {}).get("content_hash")
+            for identifier in ids
+            if identifier in metadata
+        }
+
     def reset(self) -> None:
         with self._lock:
             self._clear_memory()
@@ -359,6 +373,18 @@ class ChromaVectorStore(VectorStore):
                 return int(collection.count())
             return int(len(collection.get(where={"document_id": document_id}, include=[]).get("ids") or []))
 
+    def existing_hashes(self, ids: Sequence[str]) -> dict[str, str | None]:
+        if not ids:
+            return {}
+        with self._lock:
+            result = self.collection.get(ids=list(ids), include=["metadatas"])
+        found = result.get("ids") or []
+        metadatas = result.get("metadatas") or []
+        return {
+            str(identifier): dict(metadata or {}).get("content_hash")
+            for identifier, metadata in zip(found, metadatas)
+        }
+
     def reset(self) -> None:
         with self._lock:
             try:
@@ -446,6 +472,7 @@ def records_from_rows(rows: Iterable[dict[str, Any]]) -> list[VectorRecord]:
             "heading": row.get("heading"),
             "char_start": row.get("char_start"),
             "char_end": row.get("char_end"),
+            "content_hash": hashlib.sha1(str(row.get("content") or "").encode("utf-8")).hexdigest(),
         }
         metadata = {k: v for k, v in metadata.items() if v is not None}
         records.append(

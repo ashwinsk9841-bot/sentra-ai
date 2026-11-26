@@ -26,11 +26,15 @@ from ..logger import get_logger
 from .repository import (
     BackendHealth,
     SentinelRepository,
+    cached_device_pk,
+    cached_table_counts,
     chunk_row,
     dump_json,
     frame,
+    invalidate_store_cache,
     load_json,
     new_id,
+    parse_dt,
     severity_for_risk,
     to_iso,
     utcnow,
@@ -330,6 +334,7 @@ class LocalRepository(SentinelRepository):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._cache_key = f"local:{self.db_path.resolve()}"
         # Reentrant: register_device() holds the lock while calling _execute().
         self._write_lock = threading.RLock()
         self._initialised = False
@@ -351,16 +356,22 @@ class LocalRepository(SentinelRepository):
         return conn
 
     def _query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        started = time.perf_counter()
         try:
             cur = self._conn.execute(sql, tuple(params))
-            return [dict(r) for r in cur.fetchall()]
+            rows = [dict(r) for r in cur.fetchall()]
+            log.debug("local query %s %.2fms", sql.split(None, 1)[0].upper(), (time.perf_counter() - started) * 1000)
+            return rows
         except sqlite3.Error as exc:
             raise DatabaseError(f"SQLite query failed: {exc}") from exc
 
     def _execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        started = time.perf_counter()
         try:
             with self._write_lock:
                 cur = self._conn.execute(sql, tuple(params))
+            log.debug("local write %s %.2fms", sql.split(None, 1)[0].upper(), (time.perf_counter() - started) * 1000)
+            invalidate_store_cache(self._cache_key)
             return cur.rowcount
         except sqlite3.Error as exc:
             raise DatabaseError(f"SQLite write failed: {exc}") from exc
@@ -368,9 +379,12 @@ class LocalRepository(SentinelRepository):
     def _executemany(self, sql: str, rows: Sequence[Sequence[Any]]) -> int:
         if not rows:
             return 0
+        started = time.perf_counter()
         try:
             with self._write_lock:
                 cur = self._conn.executemany(sql, [tuple(r) for r in rows])
+            log.debug("local batch write %s %.2fms", sql.split(None, 1)[0].upper(), (time.perf_counter() - started) * 1000)
+            invalidate_store_cache(self._cache_key)
             return cur.rowcount
         except sqlite3.Error as exc:
             raise DatabaseError(f"SQLite batch write failed: {exc}") from exc
@@ -644,8 +658,11 @@ class LocalRepository(SentinelRepository):
         return self._execute(f"UPDATE devices SET {', '.join(assignments)} WHERE device_id=?", params) > 0
 
     def resolve_device_pk(self, device_id: str) -> str | None:
-        rows = self._query("SELECT id FROM devices WHERE device_id=?", (device_id,))
-        return rows[0]["id"] if rows else None
+        return cached_device_pk(
+            self._cache_key,
+            device_id,
+            lambda: (self._query("SELECT id FROM devices WHERE device_id=?", (device_id,)) or [{}])[0].get("id"),
+        )
 
     # -- telemetry ---------------------------------------------------------- #
     def insert_system_metrics(self, rows: Sequence[Mapping[str, Any]]) -> int:
@@ -742,8 +759,12 @@ class LocalRepository(SentinelRepository):
     def _device_pks(self, device_id: str | None) -> list[str] | None:
         if not device_id:
             return None
-        rows = self._query("SELECT id FROM devices WHERE device_id=?", (device_id,))
-        return [r["id"] for r in rows] or ["__none__"]
+        pk = cached_device_pk(
+            self._cache_key,
+            device_id,
+            lambda: (self._query("SELECT id FROM devices WHERE device_id=?", (device_id,)) or [{}])[0].get("id"),
+        )
+        return [pk] if pk else ["__none__"]
 
     def _time_filters(
         self, since: datetime | None, until: datetime | None
@@ -1388,6 +1409,9 @@ class LocalRepository(SentinelRepository):
 
     # -- aggregates ------------------------------------------------------------ #
     def table_counts(self) -> dict[str, int]:
+        return cached_table_counts(self._cache_key, self._table_counts_uncached)
+
+    def _table_counts_uncached(self) -> dict[str, int]:
         tables = (
             "devices",
             "system_metrics",
@@ -1411,6 +1435,51 @@ class LocalRepository(SentinelRepository):
             except DatabaseError:
                 counts[table] = 0
         return counts
+
+    def system_metrics_summary(
+        self,
+        *,
+        device_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 200000,
+    ) -> dict[str, Any] | None:
+        pks = self._device_pks(device_id)
+        where = ["1=1"]
+        params: list[Any] = []
+        if pks is not None:
+            where.append(f"device_id IN {_ph(pks)}")
+            params.extend(pks)
+        clause, extra = self._time_filters(since, None)
+        if clause:
+            where.append(clause)
+        params.extend(extra)
+        condition = " AND ".join(where)
+        try:
+            rows = self._query(
+                f"SELECT COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+                f"FROM system_metrics WHERE {condition}",
+                params,
+            )
+            total = int(rows[0]["n"]) if rows else 0
+            bounded = min(max(1, int(limit)), total)
+            first_ts = rows[0].get("first_ts") if rows else None
+            last_ts = rows[0].get("last_ts") if rows else None
+            if total > bounded and bounded > 0:
+                rows = self._query(
+                    f"SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM "
+                    f"(SELECT ts FROM system_metrics WHERE {condition} ORDER BY ts ASC LIMIT ?)",
+                    [*params, bounded],
+                )
+                if rows:
+                    first_ts = rows[0].get("first_ts")
+                    last_ts = rows[0].get("last_ts")
+            return {
+                "received": bounded,
+                "first_ts": parse_dt(first_ts),
+                "last_ts": parse_dt(last_ts),
+            }
+        except DatabaseError:
+            return None
 
 
 __all__ = ["LocalRepository", "SCHEMA_VERSION"]

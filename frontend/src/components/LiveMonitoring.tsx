@@ -34,6 +34,10 @@ interface ChartCardProps {
   spikes?: boolean;
 }
 
+function toPoints(ts: string[], values?: (number | null)[]): { t: string; v: number | null }[] {
+  return ts.map((t, i) => ({ t, v: values?.[i] === undefined ? null : num(values[i]) }));
+}
+
 /** One neon chart tile inside Live System Monitoring. */
 function ChartCard({
   title,
@@ -148,15 +152,14 @@ function ChartCard({
 
 /** LIVE SYSTEM MONITORING: CPU, memory, network and disk, 2x2. */
 export function LiveMonitoring({ data, window, onWindowChange }: Props) {
-  const ts = data?.series?.ts ?? [];
-  const metrics = data?.series?.metrics ?? {};
+  const rawTs = data?.series?.ts;
+  const rawMetrics = data?.series?.metrics;
+  const ts = useMemo(() => rawTs ?? [], [rawTs]);
+  const metrics = useMemo(() => rawMetrics ?? {}, [rawMetrics]);
   const network = data?.network;
 
-  const toPoints = (values?: (number | null)[]) =>
-    ts.map((t, i) => ({ t, v: values?.[i] === undefined ? null : num(values[i]) }));
-
-  const cpuPoints = toPoints(metrics.cpu_percent);
-  const memPoints = toPoints(metrics.memory_percent);
+  const cpuPoints = useMemo(() => toPoints(ts, metrics.cpu_percent), [ts, metrics]);
+  const memPoints = useMemo(() => toPoints(ts, metrics.memory_percent), [ts, metrics]);
 
   // Network throughput: sent + received, per timestamp. When the window holds no
   // network rows the tile still renders on the system-metric axis with null values

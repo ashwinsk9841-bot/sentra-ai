@@ -4,28 +4,65 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+coverage/
+htmlcov/
 
 # Secrets and local environment
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+*service-account*.json
+*credentials*.json
+.streamlit/secrets.toml
 
 # Local database and runtime data
 data/*.db
 data/*.db-journal
+data/*.db-shm
+data/*.db-wal
 data/*.sqlite3
+data/agent/identity.json
+data/agent/spool.jsonl
+data/models/*.joblib
+data/smoke_rag/
+data/vectors/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 *.log
+logs/
+*.tmp
+*.temp
+*.bak
+*.swp
+*.orig
+.tmp/
+temp/
+tmp/
 
 # Node / Next.js
 node_modules/
 .next/
+dist/
 out/
 build/
 *.tsbuildinfo
+.vercel/
 
 # Tooling scratch
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/

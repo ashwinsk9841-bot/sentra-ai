@@ -31,13 +31,6 @@ function BrandMark({ size = 34 }: { size?: number }) {
 
 export function SentraSidebar({ collapsed, onToggle }: Props) {
   const pathname = usePathname();
-  const [now, setNow] = useState<Date | null>(null);
-
-  useEffect(() => {
-    setNow(new Date());
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   const isActive = (href: string) =>
     href === '/' ? pathname === '/' : pathname === href || pathname.startsWith(`${href}/`);
@@ -132,19 +125,7 @@ export function SentraSidebar({ collapsed, onToggle }: Props) {
               </p>
             )}
 
-            {!collapsed && (
-              <div className="mt-3 border-t border-cyan/10 pt-2.5">
-                <div className="label-micro text-[8.5px]">SYSTEM TIME</div>
-                <div className="tabular mt-1 text-[13px] font-semibold text-ink">
-                  {now
-                    ? now.toLocaleTimeString('en-GB', { hour12: false })
-                    : '--:--:--'}
-                </div>
-                <div className="text-[9.5px] text-muted">
-                  {now ? isoDay(now.toISOString()) : '---------'}
-                </div>
-              </div>
-            )}
+            {!collapsed && <SystemClock />}
           </div>
         </div>
       </aside>
@@ -168,6 +149,28 @@ export function SentraSidebar({ collapsed, onToggle }: Props) {
       {/* Mobile drawer */}
       <MobileNav pathname={pathname} isActive={isActive} />
     </>
+  );
+}
+
+function SystemClock() {
+  const [now, setNow] = useState<Date | null>(null);
+
+  useEffect(() => {
+    setNow(new Date());
+    const id = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <div className="mt-3 border-t border-cyan/10 pt-2.5">
+      <div className="label-micro text-[8.5px]">SYSTEM TIME</div>
+      <div className="tabular mt-1 text-[13px] font-semibold text-ink">
+        {now ? now.toLocaleTimeString('en-GB', { hour12: false }) : '--:--:--'}
+      </div>
+      <div className="text-[9.5px] text-muted">
+        {now ? isoDay(now.toISOString()) : '---------'}
+      </div>
+    </div>
   );
 }
 

@@ -51,6 +51,7 @@ __all__ = [
     "HashingEmbedder",
     "RemoteEmbedder",
     "cosine_similarity",
+    "embed_texts",
     "get_embedder",
 ]
 
@@ -64,6 +65,24 @@ class EmbeddingProvider(Protocol):
     def embed(self, texts: Sequence[str]) -> np.ndarray: ...
 
     def embed_one(self, text: str) -> np.ndarray: ...
+
+
+def embed_texts(provider: EmbeddingProvider, texts: Sequence[str]) -> np.ndarray:
+    """Embed *texts* once per distinct input, restoring the original order."""
+    if not texts:
+        return provider.embed([])
+    blank = " " if isinstance(provider, RemoteEmbedder) else ""
+    inputs = [text if text else blank for text in texts]
+    unique: list[str] = []
+    positions: dict[str, int] = {}
+    for text in inputs:
+        if text not in positions:
+            positions[text] = len(unique)
+            unique.append(text)
+    vectors = provider.embed(unique)
+    if len(unique) == len(inputs):
+        return vectors
+    return vectors[[positions[text] for text in inputs]]
 
 
 # --------------------------------------------------------------------------- #
@@ -245,21 +264,23 @@ def cosine_similarity(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # Factory
 # --------------------------------------------------------------------------- #
-_embedder_cache: dict[tuple[str, str, str, int], EmbeddingProvider] = {}
+_embedder_cache: dict[tuple[str, str, str, int, float], EmbeddingProvider] = {}
 _cache_lock = threading.Lock()
 
 
 def get_embedder(settings: Settings | None = None, *, force_local: bool = False) -> EmbeddingProvider:
     """Return the configured embedding provider (cached per configuration)."""
     cfg = settings or get_settings()
+    timeout = float(getattr(cfg, "embedding_timeout_s", 45.0))
     if force_local or not cfg.remote_embeddings_configured:
-        key = ("local", "", "", EMBEDDING_DIM)
+        key = ("local", "", "", EMBEDDING_DIM, timeout)
     else:
         key = (
             "remote",
             cfg.embedding_base_url,
             cfg.embedding_model,
             EMBEDDING_DIM,
+            timeout,
         )
     with _cache_lock:
         cached = _embedder_cache.get(key)
@@ -274,6 +295,7 @@ def get_embedder(settings: Settings | None = None, *, force_local: bool = False)
             base_url=cfg.embedding_base_url,
             model=cfg.embedding_model,
             dimension=EMBEDDING_DIM,
+            timeout=timeout,
         )
     with _cache_lock:
         _embedder_cache[key] = provider

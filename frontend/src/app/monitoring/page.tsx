@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CartesianGrid,
   Line,
@@ -52,8 +52,22 @@ export default function MonitoringPage() {
     void load(timeWindow);
   }, [load, timeWindow]);
 
-  const ts = data?.series?.ts ?? [];
-  const metrics = data?.series?.metrics ?? {};
+  const rawTs = data?.series?.ts;
+  const rawMetrics = data?.series?.metrics;
+  const ts = useMemo(() => rawTs ?? [], [rawTs]);
+  const metrics = useMemo(() => rawMetrics ?? {}, [rawMetrics]);
+
+  const tracks = useMemo(
+    () =>
+      TRACKS.map((track) => {
+        const values = metrics[track.key];
+        const points = ts.map((t, i) => ({ t, v: num(values?.[i]) }));
+        const stroke = ACCENT_HEX[track.accent];
+        const last = [...points].reverse().find((p) => p.v !== null)?.v ?? null;
+        return { track, points, stroke, last };
+      }),
+    [ts, metrics],
+  );
 
   return (
     <div className="animate-rise-in">
@@ -74,13 +88,8 @@ export default function MonitoringPage() {
           <div className="mb-4 grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)]">
             <Panel title="Telemetry Streams" status={<LivePill />}>
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {TRACKS.map((track) => {
-                  const values = metrics[track.key];
-                  const points = ts.map((t, i) => ({ t, v: num(values?.[i]) }));
-                  const stroke = ACCENT_HEX[track.accent];
-                  const last = [...points].reverse().find((p) => p.v !== null)?.v ?? null;
-                  return (
-                    <div key={track.key} className="min-w-0">
+                {tracks.map(({ track, points, stroke, last }) => (
+                  <div key={track.key} className="min-w-0">
                       <div className="mb-1 flex items-baseline justify-between">
                         <span className="text-[10.5px] text-muted">{track.label}</span>
                         <span
@@ -154,9 +163,8 @@ export default function MonitoringPage() {
                           </ResponsiveContainer>
                         )}
                       </div>
-                    </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             </Panel>
 

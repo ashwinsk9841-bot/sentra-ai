@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import { HeroSection } from '@/components/HeroSection';
 import { MetricRow } from '@/components/MetricRow';
@@ -8,42 +8,11 @@ import { LiveMonitoring } from '@/components/LiveMonitoring';
 import { SystemRisk } from '@/components/SystemRisk';
 import { RecentAnomalies, SecurityTimeline } from '@/components/RecentAnomalies';
 import { AIInvestigation } from '@/components/AIInvestigation';
-import { dashboard } from '@/lib/api';
-import type { DashboardPayload } from '@/lib/types';
+import { useDashboard } from '@/lib/useDashboard';
 
 export default function OverviewPage() {
-  const [data, setData] = useState<DashboardPayload | null>(null);
   const [timeWindow, setTimeWindow] = useState('1h');
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const load = useCallback(
-    async (nextWindow: string, quiet = false) => {
-      if (quiet) setRefreshing(true);
-      try {
-        const payload = await dashboard(nextWindow);
-        setData(payload);
-        setError(null);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to reach the SENTRA backend');
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    void load(timeWindow);
-  }, [load, timeWindow]);
-
-  // Keep the overview live without hammering the backend.
-  useEffect(() => {
-    const id = window.setInterval(() => void load(timeWindow, true), 20000);
-    return () => window.clearInterval(id);
-  }, [load, timeWindow]);
+  const { data, error, loading, refreshing, reload } = useDashboard(timeWindow, 20000);
 
   return (
     <div className="animate-rise-in">
@@ -59,7 +28,7 @@ export default function OverviewPage() {
             <div className="text-[12px] font-semibold text-danger">Backend unreachable</div>
             <p className="truncate text-[10.5px] text-muted">{error}</p>
           </div>
-          <button type="button" className="btn-neon" onClick={() => void load(timeWindow)}>
+          <button type="button" className="btn-neon" onClick={() => void reload()}>
             <RefreshCw size={12} /> Retry
           </button>
         </div>

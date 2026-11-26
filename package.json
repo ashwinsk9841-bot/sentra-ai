@@ -1,0 +1,24 @@
+{
+  "name": "sentra-ai",
+  "version": "1.0.0",
+  "description": "**System intelligence for infrastructure that has to stay up.**",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashwinsk9841-bot/sentra-ai-.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/ashwinsk9841-bot/sentra-ai-/issues"
+  },
+  "homepage": "https://github.com/ashwinsk9841-bot/sentra-ai-#readme"
+}

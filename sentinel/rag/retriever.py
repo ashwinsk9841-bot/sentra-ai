@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -92,6 +93,24 @@ class RetrievedChunk:
         }
 
 
+@dataclass(slots=True)
+class _Bm25Index:
+    """Query-independent BM25 statistics for one corpus revision."""
+
+    term_counts: list[Counter]
+    doc_lengths: list[int]
+    avg_length: float
+    total_docs: int
+    document_frequency: Counter
+    keys: list[str]
+
+
+@dataclass(slots=True)
+class _CorpusSnapshot:
+    frame: pd.DataFrame
+    bm25: _Bm25Index | None
+
+
 class Retriever:
     """Loads chunks from the database, keeps the index fresh, and searches."""
 
@@ -107,6 +126,8 @@ class Retriever:
         self.settings = settings or get_settings()
         self._store = store
         self._embedder = embedder
+        self._lock = threading.RLock()
+        self._snapshots: OrderedDict[tuple[Any, ...], _CorpusSnapshot] = OrderedDict()
 
     # -- lazily constructed dependencies ------------------------------------ #
     @property
@@ -124,8 +145,35 @@ class Retriever:
         return self._embedder
 
     # -- corpus ------------------------------------------------------------- #
-    def load_corpus(self, document_id: str | None = None) -> pd.DataFrame:
-        """All indexed chunks (optionally for one document) with document meta."""
+    def _corpus_revision(self, document_id: str | None) -> tuple[Any, ...]:
+        try:
+            vectors = int(self.store.count())
+        except Exception:
+            vectors = -1
+        for name in ("rag_revision", "corpus_revision", "documents_revision"):
+            signal = getattr(self.repo, name, None)
+            if signal is None:
+                continue
+            try:
+                token = signal() if callable(signal) else signal
+            except Exception:
+                continue
+            if token is not None:
+                return (document_id or "", f"repo:{token}", vectors)
+        try:
+            documents = self.repo.list_documents()
+        except Exception:
+            documents = None
+        if documents is None or documents.empty:
+            return (document_id or "", 0, "", vectors)
+        updated = ""
+        if "updated_at" in documents.columns:
+            updated = str(documents["updated_at"].max())
+        elif "created_at" in documents.columns:
+            updated = str(documents["created_at"].max())
+        return (document_id or "", int(len(documents)), updated, vectors)
+
+    def _fetch_corpus(self, document_id: str | None) -> pd.DataFrame:
         chunks = self.repo.fetch_chunks(document_id=document_id)
         if chunks.empty:
             return chunks
@@ -136,6 +184,29 @@ class Retriever:
             chunks["title"] = chunks["document_id"].map(lambda d: meta.get(d, {}).get("title"))
         return chunks
 
+    def _snapshot(self, document_id: str | None) -> _CorpusSnapshot:
+        key = self._corpus_revision(document_id)
+        with self._lock:
+            cached = self._snapshots.get(key)
+            if cached is not None:
+                self._snapshots.move_to_end(key)
+                return cached
+            frame = self._fetch_corpus(document_id)
+            snapshot = _CorpusSnapshot(frame=frame, bm25=self._build_bm25(frame))
+            self._snapshots[key] = snapshot
+            while len(self._snapshots) > 4:
+                self._snapshots.popitem(last=False)
+            return snapshot
+
+    def invalidate(self) -> None:
+        """Discard cached corpora and BM25 statistics after an index mutation."""
+        with self._lock:
+            self._snapshots.clear()
+
+    def load_corpus(self, document_id: str | None = None) -> pd.DataFrame:
+        """All indexed chunks (optionally for one document) with document meta."""
+        return self._snapshot(document_id).frame.copy()
+
     def ensure_indexed(self, document_id: str | None = None, *, rebuild: bool = False) -> int:
         """Bring the vector index in line with the stored chunks.
 
@@ -143,7 +214,7 @@ class Retriever:
         missing in the database are (re-)embedded here, so the index survives a
         cold start or a wiped vector directory.
         """
-        corpus = self.load_corpus(document_id)
+        corpus = self._snapshot(document_id).frame
         if corpus.empty:
             return 0
         if rebuild:
@@ -159,14 +230,25 @@ class Retriever:
         records = records_from_rows(rows)
         if not records:
             return 0
-        written = self.store.upsert(records)
-        log.info("Indexed %d chunk vector(s) via %s", written, self.store.name)
+        if rebuild:
+            targets = records
+        else:
+            known = self.store.existing_hashes([r.id for r in records])
+            targets = [r for r in records if known.get(r.id) != r.metadata.get("content_hash")]
+        if targets:
+            written = self.store.upsert(targets)
+            log.info("Indexed %d new chunk vector(s) via %s", written, self.store.name)
+        else:
+            written = 0
+        self.invalidate()
         return written
 
     def _embed_missing(self, rows: Sequence[dict[str, Any]]) -> None:
+        from .embeddings import embed_texts
+
         texts = [str(r.get("content") or "") for r in rows]
         try:
-            vectors = self.embedder.embed(texts)
+            vectors = embed_texts(self.embedder, texts)
         except Exception as exc:
             log.warning("Could not embed %d chunk(s): %s", len(texts), exc)
             return
@@ -196,15 +278,26 @@ class Retriever:
             self.repo.delete_chunks(document_id)
         except Exception as exc:
             log.warning("Chunk delete failed for %s: %s", document_id, exc)
+        self.invalidate()
         return removed
 
-    def index_stats(self) -> dict[str, Any]:
-        corpus = self.load_corpus()
+    def index_stats(self, documents: pd.DataFrame | None = None) -> dict[str, Any]:
+        vectors = int(self.store.count())
+        docs = documents if documents is not None else self.repo.list_documents()
+        chunks = vectors
+        document_count = 0
+        if docs is not None and not docs.empty:
+            if "chunk_count" in docs.columns:
+                counts = pd.to_numeric(docs["chunk_count"], errors="coerce").fillna(0)
+                chunks = int(counts.sum())
+                document_count = int((counts > 0).sum())
+            else:
+                document_count = int(len(docs))
         return {
             "backend": self.store.name,
-            "chunks": int(len(corpus)),
-            "vectors": int(self.store.count()),
-            "documents": int(corpus["document_id"].nunique()) if not corpus.empty else 0,
+            "chunks": chunks,
+            "vectors": vectors,
+            "documents": document_count,
             "dimension": int(getattr(self.embedder, "dimension", 0) or 0),
         }
 
@@ -225,7 +318,8 @@ class Retriever:
         limit = max(1, int(top_k or self.settings.rag_top_k))
         floor = self.settings.rag_min_score if min_score is None else float(min_score)
 
-        corpus = self.load_corpus(document_id)
+        snapshot = self._snapshot(document_id)
+        corpus = snapshot.frame
         if corpus.empty:
             return []
 
@@ -237,7 +331,7 @@ class Retriever:
             by_key[f"{hit.document_id}::{hit.chunk_index}"] = self._to_chunk(hit, corpus)
 
         # BM25 over the (possibly much larger) chunk set.
-        lexical = self._bm25(cleaned, corpus, document_id)
+        lexical = self._score_bm25(snapshot.bm25, cleaned)
         query_terms = set(tokenize(cleaned))
 
         results: list[RetrievedChunk] = []
@@ -301,42 +395,59 @@ class Retriever:
         )
 
     @staticmethod
-    def _bm25(query: str, corpus: pd.DataFrame, document_id: str | None) -> dict[str, float]:
-        """Okapi BM25 with a small metric-name synonym table."""
-        expanded = _expand_query(query)
-        terms = tokenize(expanded)
-        if not terms or corpus.empty:
-            return {}
+    def _build_bm25(corpus: pd.DataFrame) -> _Bm25Index | None:
+        if corpus.empty:
+            return None
         term_counts = [Counter(tokenize(str(c or ""))) for c in corpus["content"].tolist()]
         doc_lengths = [sum(c.values()) or 1 for c in term_counts]
-        avg_length = sum(doc_lengths) / max(1, len(doc_lengths))
-        total_docs = len(term_counts)
         document_frequency: Counter = Counter()
         for counts in term_counts:
             for term in set(counts):
                 document_frequency[term] += 1
+        keys = [
+            f"{document_id}::{int(chunk_index)}"
+            for document_id, chunk_index in zip(corpus["document_id"], corpus["chunk_index"])
+        ]
+        return _Bm25Index(
+            term_counts=term_counts,
+            doc_lengths=doc_lengths,
+            avg_length=sum(doc_lengths) / max(1, len(doc_lengths)),
+            total_docs=len(term_counts),
+            document_frequency=document_frequency,
+            keys=keys,
+        )
 
+    @staticmethod
+    def _score_bm25(index: _Bm25Index | None, query: str) -> dict[str, float]:
+        """Okapi BM25 with a small metric-name synonym table."""
+        if index is None:
+            return {}
+        terms = tokenize(_expand_query(query))
+        if not terms or not index.total_docs:
+            return {}
         scores: dict[str, float] = {}
         k1, b = 1.5, 0.75
-        for index, counts in enumerate(term_counts):
+        for counts, length, key in zip(index.term_counts, index.doc_lengths, index.keys):
             score = 0.0
-            length = doc_lengths[index]
             for term in terms:
                 frequency = counts.get(term, 0)
                 if not frequency:
                     continue
-                df = document_frequency.get(term, 0)
-                idf = math.log(1 + (total_docs - df + 0.5) / (df + 0.5))
+                df = index.document_frequency.get(term, 0)
+                idf = math.log(1 + (index.total_docs - df + 0.5) / (df + 0.5))
                 score += idf * (frequency * (k1 + 1)) / (
-                    frequency + k1 * (1 - b + b * length / avg_length)
+                    frequency + k1 * (1 - b + b * length / index.avg_length)
                 )
             if score > 0:
-                key = f"{corpus.iloc[index]['document_id']}::{int(corpus.iloc[index]['chunk_index'])}"
                 scores[key] = score
         if not scores:
             return {}
         ceiling = max(scores.values()) or 1.0
         return {key: value / ceiling for key, value in scores.items()}
+
+    @staticmethod
+    def _bm25(query: str, corpus: pd.DataFrame, document_id: str | None) -> dict[str, float]:
+        return Retriever._score_bm25(Retriever._build_bm25(corpus), query)
 
 
 def _row_for(corpus: pd.DataFrame, document_id: str, chunk_index: int) -> dict[str, Any] | None:

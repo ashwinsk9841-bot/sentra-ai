@@ -18,7 +18,7 @@ the production UI.
 | Icons        | `lucide-react` (outline icons, no emojis)    |
 | Charts       | `recharts`                                   |
 | Animation    | Framer Motion + CSS keyframes                 |
-| Deployment   | Vercel compatible                             |
+| Deployment   | Vercel split frontend only (backend separate)  |
 
 ---
 
@@ -27,7 +27,9 @@ the production UI.
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local     # then point SENTRA_API_URL at your API
+cp .env.example .env.local
+# local split dev: point SENTRA_API_URL at your backend
+# integrated single-container deploy: SENTRA_API_URL is set internally
 npm run dev                    # http://localhost:3000
 ```
 

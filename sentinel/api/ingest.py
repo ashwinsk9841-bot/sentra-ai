@@ -24,6 +24,7 @@ treating the payload as a query parameter and every POST would return 422.
 """
 
 import hmac
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -35,7 +36,7 @@ from ..logger import get_logger
 
 log = get_logger("api.ingest")
 
-__all__ = ["app", "create_app", "ingest_batch", "register_device"]
+__all__ = ["app", "create_app", "ingest_batch", "ingest_items", "register_device"]
 
 
 def _require_fastapi() -> None:
@@ -86,14 +87,15 @@ def register_device(repo: SentinelRepository, payload: dict[str, Any]) -> dict[s
     }
 
 
-def ingest_batch(
-    repo: SentinelRepository, payload: dict[str, Any], *, max_rows: int = 5000
-) -> dict[str, Any]:
-    """Persist one telemetry batch for an authorised device."""
-    device_id = str(payload.get("device_id") or "").strip()
-    if not device_id:
-        raise ValueError("device_id is required")
+_TABLE_METHODS = (
+    ("system_metrics", "insert_system_metrics"),
+    ("network_metrics", "insert_network_metrics"),
+    ("process_snapshots", "insert_process_snapshots"),
+    ("logs", "insert_logs"),
+)
 
+
+def _authorize_device(repo: SentinelRepository, device_id: str) -> str:
     device = repo.get_device(device_id)
     if not device:
         raise ValueError(f"Unknown device '{device_id}'. Register it first.")
@@ -101,43 +103,110 @@ def ingest_batch(
         raise DeviceNotAuthorizedError(
             f"Device '{device_id}' is {device.get('status')}; present a valid pairing code."
         )
-
     device_pk = repo.resolve_device_pk(device_id)
     if not device_pk:
         raise ValueError(f"Could not resolve internal id for '{device_id}'.")
+    return device_pk
 
-    system = _rows(payload.get("system_metrics"), max_rows)
-    network = _rows(payload.get("network_metrics"), max_rows)
-    processes = _rows(payload.get("process_snapshots"), max_rows)
-    logs = _rows(payload.get("logs"), max_rows)
+
+def _ingest_items(
+    repo: SentinelRepository, items: list[dict[str, Any]], *, max_rows: int
+) -> tuple[int, list[tuple[str, Exception]], dict[str, dict[str, int]]]:
+    resolved: dict[str, tuple[str | None, Exception | None]] = {}
+    grouped: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    system_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    agent_versions: dict[str, Any] = {}
+    counts: dict[str, dict[str, int]] = {}
+    errors: list[tuple[str, Exception]] = []
+
+    for item in items:
+        raw_id = item.get("device_id")
+        device_id = str(raw_id or "").strip()
+        if not device_id:
+            errors.append((str(raw_id or ""), ValueError("device_id is required")))
+            continue
+        if device_id not in resolved:
+            try:
+                resolved[device_id] = (_authorize_device(repo, device_id), None)
+            except (DeviceNotAuthorizedError, ValueError) as exc:
+                resolved[device_id] = (None, exc)
+        device_pk, error = resolved[device_id]
+        if error is not None or device_pk is None:
+            errors.append((device_id, error or ValueError("device_id is required")))
+            continue
+
+        rows_by_table = {
+            "system_metrics": _rows(item.get("system_metrics"), max_rows),
+            "network_metrics": _rows(item.get("network_metrics"), max_rows),
+            "process_snapshots": _rows(item.get("process_snapshots"), max_rows),
+            "logs": _rows(item.get("logs"), max_rows),
+        }
+        counts.setdefault(device_id, {table: 0 for table, _ in _TABLE_METHODS})
+        for table, rows in rows_by_table.items():
+            counts[device_id][table] += len(rows)
+            grouped[device_id][table].extend(_with_pk(row, device_pk) for row in rows)
+        system_rows[device_id].extend(rows_by_table["system_metrics"])
+        if item.get("agent_version") is not None:
+            agent_versions[device_id] = item.get("agent_version")
+        else:
+            agent_versions.setdefault(device_id, None)
 
     accepted = 0
-    if system:
-        accepted += repo.insert_system_metrics([_with_pk(r, device_pk) for r in system])
-    if network:
-        accepted += repo.insert_network_metrics([_with_pk(r, device_pk) for r in network])
-    if processes:
-        accepted += repo.insert_process_snapshots([_with_pk(r, device_pk) for r in processes])
-    if logs:
-        accepted += repo.insert_logs([_with_pk(r, device_pk) for r in logs])
+    failed_devices: set[str] = set()
+    for device_id, (device_pk, error) in resolved.items():
+        if error is not None or device_pk is None:
+            failed_devices.add(device_id)
+            continue
+        for table, method in _TABLE_METHODS:
+            rows = grouped.get(device_id, {}).get(table, [])
+            if not rows:
+                continue
+            try:
+                accepted += int(getattr(repo, method)(rows))
+            except Exception as exc:
+                errors.append((device_id, exc))
+                failed_devices.add(device_id)
+                break
 
-    repo.touch_device(
-        device_id,
-        cpu_percent=_latest(system, "cpu_percent"),
-        disk_percent=_latest(system, "disk_percent"),
-        agent_version=payload.get("agent_version"),
-    )
+    for device_id, (device_pk, error) in resolved.items():
+        if error is not None or device_pk is None or device_id in failed_devices:
+            continue
+        repo.touch_device(
+            device_id,
+            cpu_percent=_latest(system_rows.get(device_id, []), "cpu_percent"),
+            disk_percent=_latest(system_rows.get(device_id, []), "disk_percent"),
+            agent_version=agent_versions.get(device_id),
+        )
+    return accepted, errors, counts
 
+
+def ingest_batch(
+    repo: SentinelRepository, payload: dict[str, Any], *, max_rows: int = 5000
+) -> dict[str, Any]:
+    """Persist one telemetry batch for an authorised device."""
+    accepted, errors, counts = _ingest_items(repo, [payload], max_rows=max_rows)
+    if errors:
+        raise errors[0][1]
+    device_id = str(payload.get("device_id") or "").strip()
     return {
         "device_id": device_id,
         "accepted": accepted,
-        "counts": {
-            "system_metrics": len(system),
-            "network_metrics": len(network),
-            "process_snapshots": len(processes),
-            "logs": len(logs),
-        },
+        "counts": counts.get(
+            device_id, {table: 0 for table, _ in _TABLE_METHODS}
+        ),
         "received_at": _now().isoformat(),
+    }
+
+
+def ingest_items(
+    repo: SentinelRepository, items: list[dict[str, Any]], *, max_rows: int = 5000
+) -> dict[str, Any]:
+    accepted, errors, _ = _ingest_items(repo, items, max_rows=max_rows)
+    return {
+        "accepted": accepted,
+        "errors": [{"device_id": device_id, "error": str(exc)} for device_id, exc in errors],
     }
 
 
@@ -245,16 +314,9 @@ def create_app(settings: Settings | None = None, repo: SentinelRepository | None
 
     @application.post("/api/v1/ingest", dependencies=[Depends(require_key)])
     def ingest(body: IngestRequest) -> JSONResponse:
-        accepted = 0
-        errors: list[dict[str, str]] = []
-        for item in body.items:
-            try:
-                result = ingest_batch(repository, item.model_dump())
-                accepted += int(result["accepted"])
-            except DeviceNotAuthorizedError as exc:
-                errors.append({"device_id": item.device_id, "error": str(exc)})
-            except ValueError as exc:
-                errors.append({"device_id": item.device_id, "error": str(exc)})
+        result = ingest_items(repository, [item.model_dump() for item in body.items])
+        accepted = int(result["accepted"])
+        errors: list[dict[str, str]] = result["errors"]
         if errors and accepted == 0:
             return JSONResponse(
                 status_code=403 if all("AUTHORIZED" in e["error"] or "not" in e["error"] for e in errors) else 400,

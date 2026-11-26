@@ -15,6 +15,20 @@ interface Hit {
   document_id?: string;
 }
 
+function displayValue(value: unknown): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return '--';
+  const text = String(value).trim();
+  return text || '--';
+}
+
+function embedderInfo(value: unknown): { provider: string; model: string } {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    return { provider: displayValue(record.provider), model: displayValue(record.model) };
+  }
+  return { provider: displayValue(value), model: '--' };
+}
+
 export default function RagLabPage() {
   const [data, setData] = useState<RagPayload | null>(null);
   const [query, setQuery] = useState('cpu spike investigation');
@@ -67,6 +81,7 @@ export default function RagLabPage() {
 
   const stats = (data?.stats ?? {}) as Record<string, unknown>;
   const usage = (data?.usage ?? {}) as Record<string, unknown>;
+  const embedder = embedderInfo(stats.embedder);
 
   return (
     <div className="animate-rise-in">
@@ -206,8 +221,8 @@ export default function RagLabPage() {
       )}
 
       <p className="mt-3 text-[10px] text-muted/70">
-        Embedding provider: {titleCase(String((stats.embedder as string) ?? 'local-hashing'))} &middot;
-        chunk size {String(stats.chunk_size ?? '--')} &middot; top-k {String(stats.top_k ?? '--')}
+        Embedding provider: {titleCase(embedder.provider)} &middot; model {embedder.model} &middot;
+        chunk size {displayValue(stats.chunk_size)} &middot; top-k {displayValue(stats.top_k)}
       </p>
     </div>
   );

@@ -4,8 +4,7 @@ import { useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { Bell, ChevronDown, Search, Settings2, ShieldCheck } from 'lucide-react';
 import { NAV } from '@/lib/nav';
-import { dashboard } from '@/lib/api';
-import type { DashboardPayload } from '@/lib/types';
+import { loadDashboard, useDashboard } from '@/lib/useDashboard';
 
 interface Props {
   collapsed: boolean;
@@ -15,20 +14,11 @@ export function SentraHeader({ collapsed }: Props) {
   const pathname = usePathname();
   const router = useRouter();
   const [query, setQuery] = useState('');
-  const [data, setData] = useState<DashboardPayload | null>(null);
+  const { data: payload, error } = useDashboard('1h');
+  const data = error ? null : payload;
 
   useEffect(() => {
-    let active = true;
-    dashboard('1h')
-      .then((payload) => {
-        if (active) setData(payload);
-      })
-      .catch(() => {
-        if (active) setData(null);
-      });
-    return () => {
-      active = false;
-    };
+    void loadDashboard('1h');
   }, [pathname]);
 
   const online = Boolean(data?.device);

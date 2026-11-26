@@ -147,6 +147,9 @@ COPY scripts/docker_start.py /app/scripts/docker_start.py
 # Writable locations: the local SQLite/Chroma fallback store and the telemetry
 # data directory. SENTINEL_DATA_DIR points here by default.
 RUN mkdir -p /app/data /app/frontend/.next \
+ && groupadd --system sentra \
+ && useradd --system --gid sentra --home-dir /app --shell /usr/sbin/nologin sentra \
+ && chown -R sentra:sentra /app/data /app/frontend/.next \
  && chmod +x /app/scripts/docker_start.py
 
 # `next start` serves as PID 1's child; the supervisor in docker_start.py owns
@@ -158,9 +161,11 @@ STOPSIGNAL SIGTERM
 # docker_start.py binds exactly that. Only Next.js is published; the FastAPI
 # port is internal to this container and never reachable from outside.
 
-# Confirms the public port is serving. /api/health is a real end-to-end check:
+USER sentra
+
+# Confirms the public port is serving. /api/live is a lightweight end-to-end check:
 # it is served by Next.js and forwarded to FastAPI by the existing proxy.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/live" || exit 1
 
 CMD ["python", "scripts/docker_start.py"]

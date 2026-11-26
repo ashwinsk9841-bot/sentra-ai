@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -63,6 +63,8 @@ METRIC_SENSITIVITY = 4.0
 # rarely still rising when the operator looks, so judging only the final sample
 # would miss a burst that has already peaked and decayed.
 CYCLE_WINDOW_SAMPLES = 24
+
+_MISSING = object()
 
 
 # --------------------------------------------------------------------------- #
@@ -228,23 +230,30 @@ class AnomalyPipeline:
         return build_features(raw), raw
 
     # -- training ----------------------------------------------------------- #
-    def status(self, device_id: str) -> ModelStatus:
+    def status(
+        self,
+        device_id: str,
+        *,
+        available_samples: int | None = None,
+        payload: Any = _MISSING,
+    ) -> ModelStatus:
         path = self.artifact_path(device_id)
-        payload = _MODEL_CACHE.get(path)
-        available = 0
-        try:
-            available = int(len(self.repo.fetch_system_metrics(device_id=device_id, limit=1, newest_first=True)))
-        except Exception:
-            available = 0
-        if not payload:
+        resolved_payload = payload if payload is not _MISSING else _MODEL_CACHE.get(path)
+        available = available_samples
+        if available is None:
             try:
-                available = int(
-                    len(self.repo.fetch_system_metrics(device_id=device_id, limit=self.settings.history_window))
-                )
+                available = int(len(self.repo.fetch_system_metrics(device_id=device_id, limit=1, newest_first=True)))
             except Exception:
-                pass
+                available = 0
+            if not resolved_payload:
+                try:
+                    available = int(
+                        len(self.repo.fetch_system_metrics(device_id=device_id, limit=self.settings.history_window))
+                    )
+                except Exception:
+                    pass
 
-        if not payload:
+        if not resolved_payload:
             return ModelStatus(
                 device_id=device_id,
                 trained=False,
@@ -254,19 +263,19 @@ class AnomalyPipeline:
                     f"{self.settings.min_train_samples} are required to train."
                 ),
             )
-        ensemble: EnsembleDetector = payload["ensemble"]
+        ensemble: EnsembleDetector = resolved_payload["ensemble"]
         return ModelStatus(
             device_id=device_id,
             trained=True,
-            trained_at=_parse(payload.get("trained_at")),
-            sample_count=int(payload.get("n_samples") or 0),
+            trained_at=_parse(resolved_payload.get("trained_at")),
+            sample_count=int(resolved_payload.get("n_samples") or 0),
             available_samples=available,
             models=[m.name for m in ensemble.members],
             artifact=str(path),
             message=(
-                f"Ensemble trained on {payload.get('n_samples')} samples "
-                f"({payload.get('feature_count')} features) at "
-                f"{_format_dt(payload.get('trained_at'))}."
+                f"Ensemble trained on {resolved_payload.get('n_samples')} samples "
+                f"({resolved_payload.get('feature_count')} features) at "
+                f"{_format_dt(resolved_payload.get('trained_at'))}."
             ),
         )
 
@@ -289,12 +298,21 @@ class AnomalyPipeline:
             return True, f"{available_samples - trained_on} new samples since last fit"
         return False, "model is current"
 
-    def train(self, device_id: str, *, force: bool = False) -> TrainReport:
+    def train(
+        self,
+        device_id: str,
+        *,
+        force: bool = False,
+        features: FeatureMatrix | None = None,
+    ) -> TrainReport:
         """Fit the ensemble on stored telemetry and persist the artifact."""
         import time
 
         started = time.perf_counter()
-        features, raw = self.load_history(device_id)
+        if features is None:
+            features, raw = self.load_history(device_id)
+        else:
+            raw = features.raw
         sample_count = 0 if features.empty else int(len(features.frame))
 
         if sample_count < self.settings.min_train_samples:
@@ -396,6 +414,7 @@ class AnomalyPipeline:
         features: FeatureMatrix,
         *,
         raw: pd.DataFrame | None = None,
+        payload: Any = _MISSING,
     ) -> tuple[pd.DataFrame, EnsembleResult | None, Preprocessor | None, EnsembleDetector | None]:
         """Score every row of the feature matrix.
 
@@ -407,9 +426,10 @@ class AnomalyPipeline:
         if features.empty:
             return pd.DataFrame(), None, None, None
 
-        payload = _MODEL_CACHE.get(self.artifact_path(device_id))
-        if payload is None:
+        resolved_payload = payload if payload is not _MISSING else _MODEL_CACHE.get(self.artifact_path(device_id))
+        if not resolved_payload:
             return pd.DataFrame(), None, None, None
+        payload = resolved_payload
         preprocessor = Preprocessor.from_dict(payload["preprocessor"])
         ensemble: EnsembleDetector = payload["ensemble"]
         # Explanations must quote the baseline the *model* learned, not the
@@ -427,44 +447,49 @@ class AnomalyPipeline:
         raw_frame = _ts_indexed(features.raw, raw)
         report_baseline = features.report_baseline
 
-        model_score_columns = {
-            name: values for name, values in result.scores.items()
+        metrics = [m for m in CORE_METRICS if f"{m}__dev" in features.frame.columns]
+        timestamps = list(features.timestamps)
+        if not metrics or not timestamps:
+            return pd.DataFrame(), result, preprocessor, ensemble
+        row_count, metric_count = len(timestamps), len(metrics)
+        deviations = features.frame[[f"{m}__dev" for m in metrics]].to_numpy(dtype="float64")
+        observed = _lookup_grid(raw_frame, timestamps, metrics)
+        baseline_values = _lookup_grid(report_baseline, timestamps, metrics)
+        baseline_mad = _lookup_grid(
+            report_baseline, timestamps, [f"{m}__mad" for m in metrics]
+        )
+        model_medians = np.array(
+            [_or_nan(_float_or_none(raw_baseline.get(f"{m}__median"))) for m in metrics],
+            dtype="float64",
+        )
+        model_mad = np.array(
+            [_or_nan(_float_or_none(raw_baseline.get(f"{m}__mad"))) for m in metrics],
+            dtype="float64",
+        )
+        expected = np.tile(model_medians, (row_count, 1))
+        fallback = ~np.isfinite(expected)
+        if fallback.any():
+            expected = np.where(fallback, baseline_values, expected)
+        spread = np.tile(model_mad, (row_count, 1))
+        fallback = ~np.isfinite(spread)
+        if fallback.any():
+            spread = np.where(fallback, baseline_mad, spread)
+        baseline_std = np.where(np.isfinite(spread), spread * 1.4826, np.nan)
+
+        columns: dict[str, Any] = {
+            "ts": np.repeat(np.asarray(timestamps, dtype=object), metric_count),
+            "metric": np.tile(np.asarray(metrics, dtype=object), row_count),
+            "deviation": deviations.reshape(-1),
+            "metric_score": (1.0 - np.exp(-np.abs(deviations) / METRIC_SENSITIVITY)).reshape(-1),
+            "observed": _nullable(observed).reshape(-1),
+            "expected": _nullable(expected).reshape(-1),
+            "baseline_std": _nullable(baseline_std).reshape(-1),
+            "row_score": np.repeat(np.asarray(result.combined, dtype="float64"), metric_count),
+            "consensus": np.repeat(np.asarray(result.consensus, dtype="float64"), metric_count),
         }
-        records: list[dict[str, Any]] = []
-        for row_index, ts in enumerate(features.timestamps):
-            raw_row = raw_frame.loc[ts] if ts in raw_frame.index else None
-            base_row = report_baseline.loc[ts] if ts in report_baseline.index else None
-            for metric in CORE_METRICS:
-                dev_feature = f"{metric}__dev"
-                if dev_feature not in features.frame.columns:
-                    continue
-                dev = float(features.frame.iloc[row_index][dev_feature])
-                metric_score = float(1.0 - np.exp(-abs(dev) / METRIC_SENSITIVITY))
-                observed = _safe(raw_row, metric)
-                expected = _float_or_none(raw_baseline.get(f"{metric}__median"))
-                std_mad = _float_or_none(raw_baseline.get(f"{metric}__mad"))
-                if expected is None and base_row is not None:
-                    expected = _safe(base_row, metric)
-                if std_mad is None and base_row is not None:
-                    std_mad = _safe(base_row, f"{metric}__mad")
-                records.append(
-                    {
-                        "ts": ts,
-                        "metric": metric,
-                        "deviation": dev,
-                        "metric_score": metric_score,
-                        "observed": observed,
-                        "expected": expected,
-                        "baseline_std": None if std_mad is None else float(std_mad) * 1.4826,
-                        "row_score": float(result.combined[row_index]),
-                        "consensus": float(result.consensus[row_index]),
-                        **{
-                            f"score__{name}": float(values[row_index])
-                            for name, values in model_score_columns.items()
-                        },
-                    }
-                )
-        return pd.DataFrame(records), result, preprocessor, ensemble
+        for name, values in result.scores.items():
+            columns[f"score__{name}"] = np.repeat(np.asarray(values, dtype="float64"), metric_count)
+        return pd.DataFrame(columns), result, preprocessor, ensemble
 
     def build_verdicts(
         self,
@@ -476,6 +501,8 @@ class AnomalyPipeline:
         thresholds: Mapping[str, float] | None = None,
         min_score: float = 0.05,
         target_ts: Any = None,
+        latest: pd.DataFrame | None = None,
+        only_metrics: Collection[str] | None = None,
     ) -> list[AnomalyVerdict]:
         """Turn per-metric scores into explained, severity-tagged verdicts.
 
@@ -487,7 +514,8 @@ class AnomalyPipeline:
 
         limits = dict(thresholds or self.thresholds)
         target_ts = pd.Timestamp(target_ts) if target_ts is not None else scores["ts"].max()
-        latest = scores[scores["ts"] == target_ts]
+        if latest is None:
+            latest = scores[scores["ts"] == target_ts]
         if latest.empty:
             return []
         model_score_columns = [c for c in latest.columns if c.startswith("score__")]
@@ -500,6 +528,8 @@ class AnomalyPipeline:
         verdicts: list[AnomalyVerdict] = []
         for _, row in latest.iterrows():
             metric = str(row["metric"])
+            if only_metrics is not None and metric not in only_metrics:
+                continue
             metric_score = float(row["metric_score"])
             row_score = float(row["row_score"])
             consensus = float(row["consensus"])
@@ -666,7 +696,7 @@ class AnomalyPipeline:
 
         trained = False
         if train and available >= self.settings.min_train_samples:
-            report = self.train(device_id)
+            report = self.train(device_id, features=features)
             trained = report.ok and not report.skipped_reason
             if not report.ok and report.message:
                 errors.append(report.message)
@@ -675,17 +705,34 @@ class AnomalyPipeline:
                 f"Model not trained: {available}/{self.settings.min_train_samples} samples available."
             )
 
-        scores, _, preprocessor, ensemble = self.score_frame(device_id, features, raw=raw)
+        payload = _MODEL_CACHE.get(self.artifact_path(device_id))
+        scores, _, preprocessor, ensemble = self.score_frame(
+            device_id, features, raw=raw, payload=payload
+        )
+        known = self._known_finding_keys(device_id) if persist else None
         findings: list[tuple[Any, AnomalyVerdict]] = []
         if not scores.empty:
-            recent = list(scores["ts"].drop_duplicates().sort_values(ascending=False))
-            for sample_ts in recent[: max(1, CYCLE_WINDOW_SAMPLES)]:
+            groups = {value: group for value, group in scores.groupby("ts", sort=False)}
+            recent = sorted(groups, reverse=True)[: max(1, CYCLE_WINDOW_SAMPLES)]
+            for sample_ts in recent:
+                latest = groups[sample_ts]
+                only_metrics = None
+                if known is not None:
+                    only_metrics = {
+                        str(metric)
+                        for metric in latest["metric"].tolist()
+                        if (str(metric), _format_dt(sample_ts)) not in known
+                    }
+                    if not only_metrics:
+                        continue
                 for verdict in self.build_verdicts(
                     scores,
                     ensemble=ensemble,
                     preprocessor=preprocessor,
                     features=features,
                     target_ts=sample_ts,
+                    latest=latest,
+                    only_metrics=only_metrics,
                 ):
                     findings.append((sample_ts, verdict))
             findings.sort(key=lambda pair: (pair[1].risk_score, pair[1].anomaly_score), reverse=True)
@@ -710,7 +757,7 @@ class AnomalyPipeline:
 
         if persist:
             try:
-                fresh = self._unseen(device_id, findings)
+                fresh = self._unseen(device_id, findings, known=known)
                 if fresh:
                     rows = [verdict.as_row(device_pk, sample_ts) for sample_ts, verdict in fresh]
                     ids = self.repo.insert_anomalies(rows)
@@ -745,7 +792,7 @@ class AnomalyPipeline:
             verdicts=verdicts,
             risk=risk,
             trained=trained,
-            status=self.status(device_id),
+            status=self.status(device_id, available_samples=available, payload=payload),
             anomalies_persisted=anomalies_persisted,
             alerts_persisted=alerts_persisted,
             row_score=float(scores["row_score"].iloc[-1]) if not scores.empty else 0.0,
@@ -760,8 +807,24 @@ class AnomalyPipeline:
             used_thresholds_only=ensemble is None,
         )
 
+    def _known_finding_keys(self, device_id: str) -> set[tuple[str, str]] | None:
+        try:
+            history = self.repo.fetch_anomalies(device_id=device_id, limit=1000)
+        except Exception as exc:
+            log.debug("Could not read anomaly history for dedupe: %s", exc)
+            return None
+        known: set[tuple[str, str]] = set()
+        if not history.empty and "metric" in history.columns and "ts" in history.columns:
+            for record in history.to_dict("records"):
+                known.add((str(record.get("metric")), _format_dt(record.get("ts"))))
+        return known
+
     def _unseen(
-        self, device_id: str, findings: Sequence[tuple[Any, AnomalyVerdict]]
+        self,
+        device_id: str,
+        findings: Sequence[tuple[Any, AnomalyVerdict]],
+        *,
+        known: set[tuple[str, str]] | None = None,
     ) -> list[tuple[Any, AnomalyVerdict]]:
         """Drop findings already recorded for the same (sample, metric).
 
@@ -771,18 +834,10 @@ class AnomalyPipeline:
         """
         if not findings:
             return []
-        try:
-            history = self.repo.fetch_anomalies(device_id=device_id, limit=1000)
-        except Exception as exc:
-            log.debug("Could not read anomaly history for dedupe: %s", exc)
+        if known is None:
+            known = self._known_finding_keys(device_id)
+        if known is None:
             return list(findings)
-        if history.empty:
-            return list(findings)
-
-        known: set[tuple[str, str]] = set()
-        if "metric" in history.columns and "ts" in history.columns:
-            for record in history.to_dict("records"):
-                known.add((str(record.get("metric")), _format_dt(record.get("ts"))))
 
         fresh: list[tuple[Any, AnomalyVerdict]] = []
         for sample_ts, verdict in findings:
@@ -840,6 +895,39 @@ def _safe(row: Any, column: str) -> float | None:
     if not np.isfinite(value):
         return None
     return value
+
+
+def _or_nan(value: float | None) -> float:
+    return np.nan if value is None else float(value)
+
+
+def _nullable(values: np.ndarray) -> np.ndarray:
+    source = np.asarray(values, dtype="float64")
+    out = np.empty(source.shape, dtype=object)
+    out[...] = source
+    out[~np.isfinite(source)] = None
+    return out
+
+
+def _lookup_grid(
+    frame: pd.DataFrame, timestamps: Sequence[Any], columns: Sequence[str]
+) -> np.ndarray:
+    grid = np.full((len(timestamps), len(columns)), np.nan, dtype="float64")
+    if frame is None or frame.empty or not len(columns):
+        return grid
+    unique = frame[~frame.index.duplicated(keep="first")]
+    try:
+        aligned = unique.reindex(timestamps)
+    except Exception:
+        return grid
+    present = [index for index, column in enumerate(columns) if column in aligned.columns]
+    if not present:
+        return grid
+    numeric = aligned[[columns[index] for index in present]].apply(
+        pd.to_numeric, errors="coerce"
+    ).to_numpy(dtype="float64")
+    grid[:, present] = numeric
+    return grid
 
 
 def _float_or_none(value: Any) -> float | None:

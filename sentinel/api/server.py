@@ -27,14 +27,19 @@ Run locally::
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
+import traceback
+import uuid
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Any, AsyncIterator, Callable
 
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse as _JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from sentinel.database.repository import json_safe
 
@@ -86,6 +91,33 @@ __all__ = ["app", "create_app"]
 
 Handler = Callable[[dict[str, list[str]], dict[str, Any]], Any]
 
+LOG = logging.getLogger("sentinel.api")
+_DOCS_PATHS = frozenset({"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"})
+
+
+def _env_flag(name: str) -> bool:
+    value = (os.environ.get(name) or "").strip().lower()
+    return bool(value) and value not in {"0", "false", "no", "off"}
+
+
+def _production_like() -> bool:
+    return (
+        _env_flag("RENDER")
+        or _env_flag("RAILWAY_ENVIRONMENT")
+        or (os.environ.get("NODE_ENV") or "").strip().lower() in {"production", "prod"}
+        or (os.environ.get("ENVIRONMENT") or "").strip().lower() in {"production", "prod"}
+    )
+
+
+def _error_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _traceback_text(exc: BaseException) -> str:
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    detail = str(exc)
+    return text.replace(detail, "<redacted>") if detail else text
+
 
 def _finite(value: Any) -> Any:
     """Replace non-finite floats with ``None``.
@@ -122,6 +154,19 @@ class JSONResponse(_JSONResponse):
         ).encode("utf-8")
 
 
+def _error_response(
+    error_id: str | None = None,
+    status_code: int = 500,
+    message: str = "Internal server error",
+) -> JSONResponse:
+    correlation_id = error_id or _error_id()
+    return JSONResponse(
+        {"ok": False, "error": message, "error_id": correlation_id},
+        status_code=status_code,
+        headers={"X-Error-Id": correlation_id, "X-Request-Id": correlation_id},
+    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Warm the service graph once so the first request is not slow."""
@@ -143,14 +188,15 @@ def _qs(**params: Any) -> dict[str, list[str]]:
 
 
 def create_app() -> FastAPI:
+    docs_enabled = not _production_like()
     app = FastAPI(
         title="SENTRA AI API",
         version="1.0.0",
         summary="Backend service for the SENTRA AI website.",
         lifespan=lifespan,
-        # Docs are useful for operators; they are never linked from the UI.
-        docs_url="/docs",
+        docs_url="/docs" if docs_enabled else None,
         redoc_url=None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     # The browser is same-origin: the Next.js route handler at
@@ -173,6 +219,59 @@ def create_app() -> FastAPI:
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["*"],
         )
+
+    @app.middleware("http")
+    async def request_timing(request: Request, call_next: Any) -> Any:
+        started = perf_counter()
+        path = request.url.path
+        error_id: str | None = None
+        status_code = 500
+        try:
+            if not docs_enabled and (path.rstrip("/") or "/") in _DOCS_PATHS:
+                response = _JSONResponse({"detail": "Not Found"}, status_code=404)
+            else:
+                response = await call_next(request)
+            status_code = response.status_code
+            error_id = response.headers.get("X-Error-Id") or getattr(
+                request.state, "error_id", None
+            )
+        except Exception as exc:
+            error_id = error_id or _error_id()
+            LOG.error(
+                "request failed: method=%s path=%s error_id=%s\n%s",
+                request.method,
+                path,
+                error_id,
+                _traceback_text(exc),
+            )
+            response = _error_response(error_id)
+            status_code = 500
+        duration_ms = round((perf_counter() - started) * 1000, 2)
+        if status_code >= 500 or duration_ms >= 500:
+            LOG.warning(
+                json.dumps(
+                    {
+                        "method": request.method,
+                        "path": path,
+                        "status": status_code,
+                        "duration_ms": duration_ms,
+                        "error_id": error_id,
+                    }
+                )
+            )
+        elif LOG.isEnabledFor(logging.DEBUG):
+            LOG.debug(
+                json.dumps(
+                    {
+                        "method": request.method,
+                        "path": path,
+                        "status": status_code,
+                        "duration_ms": duration_ms,
+                        "error_id": error_id,
+                    }
+                )
+            )
+        return response
 
     def route(
         path: str,
@@ -199,12 +298,18 @@ def create_app() -> FastAPI:
                     body = {}
             qs = _qs(window=window, device=device, limit=limit)
             try:
-                data = handler(qs, body)
+                data = await run_in_threadpool(handler, qs, body)
             except Exception as exc:  # pragma: no cover - defensive
-                return JSONResponse(
-                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                    status_code=500,
+                correlation_id = _error_id()
+                request.state.error_id = correlation_id
+                LOG.error(
+                    "handler failed: method=%s path=%s error_id=%s\n%s",
+                    request.method,
+                    path,
+                    correlation_id,
+                    _traceback_text(exc),
                 )
+                return _error_response(correlation_id)
             return JSONResponse({"ok": True, "data": data}, status_code=200)
 
         for verb in methods:
@@ -219,6 +324,55 @@ def create_app() -> FastAPI:
 
     # -- Core product surface ------------------------------------------- #
     route("/api/health", get_health)
+
+    @app.get("/api/live", include_in_schema=False)
+    def api_live() -> dict[str, Any]:
+        return {"ok": True, "data": {"status": "live"}}
+
+    @app.get("/api/ready", include_in_schema=False)
+    async def api_ready() -> JSONResponse:
+        correlation_id: str | None = None
+        try:
+            data = await run_in_threadpool(get_health, {}, {})
+        except Exception as exc:
+            correlation_id = _error_id()
+            LOG.error(
+                "readiness check failed: path=/api/ready error_id=%s\n%s",
+                correlation_id,
+                _traceback_text(exc),
+            )
+            return _error_response(correlation_id, status_code=503, message="Service not ready")
+        health = data.get("health") if isinstance(data, dict) else None
+        blocking_checks: list[dict[str, Any]] = []
+        if isinstance(health, dict):
+            checks = health.get("checks")
+            if isinstance(checks, list):
+                blocking_checks = [
+                    check
+                    for check in checks
+                    if isinstance(check, dict) and str(check.get("name")) != "AI provider"
+                ]
+        if isinstance(data, dict):
+            ready = bool(data.get("ok", True))
+            if isinstance(health, dict):
+                ready = ready and (
+                    all(bool(check.get("ok")) for check in blocking_checks)
+                    if blocking_checks
+                    else bool(health.get("ok"))
+                )
+            elif "health" in data:
+                ready = False
+        else:
+            ready = False
+        detail: dict[str, Any] = {"status": "ready" if ready else "not_ready", "healthy": ready}
+        if isinstance(health, dict) and "checked_at" in health:
+            detail["checked_at"] = health["checked_at"]
+        if ready:
+            return JSONResponse({"ok": True, "data": detail}, status_code=200)
+        return JSONResponse(
+            {"ok": False, "error": "Service not ready", "data": detail}, status_code=503
+        )
+
     route("/api/dashboard", get_dashboard)
     route("/api/devices", get_devices)
     route("/api/metrics", get_series)

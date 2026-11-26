@@ -12,7 +12,10 @@ from __future__ import annotations
 import abc
 import json
 import math
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
@@ -201,6 +204,50 @@ def frame(rows: Iterable[Mapping[str, Any]] | None) -> pd.DataFrame:
         frame_["ts"] = pd.to_datetime(ts_col, utc=True, errors="coerce")
         frame_ = frame_.sort_values("ts", kind="stable").reset_index(drop=True)
     return frame_
+
+
+_CACHE_TTL_SECONDS = 2.0
+_device_pk_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
+_table_count_cache: dict[str, tuple[float, dict[str, int]]] = {}
+_cache_lock = threading.RLock()
+
+
+def cached_device_pk(store: str, device_id: str, resolver: Callable[[], str | None]) -> str | None:
+    key = (store, str(device_id))
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _device_pk_cache.get(key)
+    if entry is not None and now - entry[0] < _CACHE_TTL_SECONDS:
+        return entry[1]
+    value = resolver()
+    with _cache_lock:
+        _device_pk_cache[key] = (time.monotonic(), value)
+    return value
+
+
+def cached_table_counts(store: str, producer: Callable[[], dict[str, int]]) -> dict[str, int]:
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _table_count_cache.get(store)
+    if entry is not None and now - entry[0] < _CACHE_TTL_SECONDS:
+        return dict(entry[1])
+    value = dict(producer())
+    with _cache_lock:
+        _table_count_cache[store] = (time.monotonic(), dict(value))
+    return value
+
+
+def invalidate_store_cache(store: str) -> None:
+    with _cache_lock:
+        for key in [key for key in _device_pk_cache if key[0] == store]:
+            _device_pk_cache.pop(key, None)
+        _table_count_cache.pop(store, None)
+
+
+def clear_query_caches() -> None:
+    with _cache_lock:
+        _device_pk_cache.clear()
+        _table_count_cache.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -507,6 +554,15 @@ class SentinelRepository(abc.ABC):
     @abc.abstractmethod
     def table_counts(self) -> dict[str, int]: ...
 
+    def system_metrics_summary(
+        self,
+        *,
+        device_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 200000,
+    ) -> dict[str, Any] | None:
+        return None
+
     # ------------------------------------------------------------------ #
     def close(self) -> None:  # pragma: no cover - overridden where needed
         """Release resources. Safe to call repeatedly."""
@@ -516,9 +572,13 @@ __all__ = [
     "BackendHealth",
     "SentinelRepository",
     "DatabaseError",
+    "cached_device_pk",
+    "cached_table_counts",
     "chunk_row",
+    "clear_query_caches",
     "dump_json",
     "frame",
+    "invalidate_store_cache",
     "json_safe",
     "load_json",
     "new_id",

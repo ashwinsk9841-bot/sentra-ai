@@ -238,6 +238,7 @@ class Settings:
     embedding_api_key: str | None = None
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_model: str = "text-embedding-3-small"
+    embedding_timeout_s: float = 45.0
 
     # -- Agent ingest ------------------------------------------------------- #
     agent_ingest_url: str | None = None
@@ -413,6 +414,8 @@ def _ok(flag: bool) -> str:
 def build_settings(overrides: Mapping[str, Any] | None = None) -> Settings:
     """Resolve configuration from the environment, applying optional overrides."""
     data_dir = Path(_lookup("SENTINEL_DATA_DIR") or (REPO_ROOT / "data")).expanduser()
+    llm_timeout_s = _lookup_float("LLM_TIMEOUT_S", 45.0, low=5.0, high=300.0)
+    embedding_timeout_s = _lookup_float("EMBEDDING_TIMEOUT_S", llm_timeout_s, low=5.0, high=300.0)
     settings = Settings(
         supabase_url=_lookup("SUPABASE_URL"),
         supabase_key=_lookup("SUPABASE_KEY") or _lookup("SUPABASE_ANON_KEY"),
@@ -420,13 +423,14 @@ def build_settings(overrides: Mapping[str, Any] | None = None) -> Settings:
         llm_api_key=_lookup("LLM_API_KEY") or _lookup("OPENAI_API_KEY"),
         llm_base_url=_lookup("LLM_BASE_URL") or "https://api.openai.com/v1",
         llm_model=_lookup("LLM_MODEL") or "gpt-4o-mini",
-        llm_timeout_s=_lookup_float("LLM_TIMEOUT_S", 45.0, low=5.0, high=300.0),
+        llm_timeout_s=llm_timeout_s,
         llm_temperature=_lookup_float("LLM_TEMPERATURE", 0.2, low=0.0, high=2.0),
         embedding_api_key=_lookup("EMBEDDING_API_KEY") or _lookup("OPENAI_API_KEY"),
         embedding_base_url=_lookup("EMBEDDING_BASE_URL")
         or _lookup("LLM_BASE_URL")
         or "https://api.openai.com/v1",
         embedding_model=_lookup("EMBEDDING_MODEL") or "text-embedding-3-small",
+        embedding_timeout_s=embedding_timeout_s,
         agent_ingest_url=_lookup("AGENT_INGEST_URL") or _lookup("SENTINEL_INGEST_URL"),
         agent_ingest_key=_lookup("AGENT_INGEST_KEY") or _lookup("SENTINEL_INGEST_KEY"),
         agent_update_interval=_lookup_int("AGENT_UPDATE_INTERVAL", 10, low=1, high=3600),
@@ -469,6 +473,8 @@ _OVERRIDE_FIELDS: Final[frozenset[str]] = frozenset(
         "enable_rag",
         "llm_model",
         "embedding_model",
+        "llm_timeout_s",
+        "embedding_timeout_s",
         "device_id",
     }
 )

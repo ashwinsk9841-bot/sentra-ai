@@ -39,41 +39,100 @@ function misconfigured(): NextResponse {
   return NextResponse.json(
     {
       ok: false,
-      error:
-        'SENTRA_API_URL is not set. Add the backend origin (for example ' +
-        'https://sentra-api.onrender.com) to the server-side environment.',
+      error: 'SENTRA_API_URL is not set. Configure the server-side backend origin.',
     },
     { status: 500, headers: { 'Cache-Control': 'no-store' } },
   );
 }
 
-async function proxy(request: NextRequest, path: string[]) {
+function invalidPath(): NextResponse {
+  return NextResponse.json(
+    { ok: false, error: 'Invalid API path.' },
+    { status: 400, headers: { 'Cache-Control': 'no-store' } },
+  );
+}
+
+function unavailable(status: number): NextResponse {
+  return NextResponse.json(
+    { ok: false, error: 'Backend unavailable.' },
+    { status, headers: { 'Cache-Control': 'no-store' } },
+  );
+}
+
+function decodeSegments(path: string[] | undefined): string[] | null {
+  const decoded: string[] = [];
+  for (const raw of path ?? []) {
+    let segment: string;
+    try {
+      segment = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    if (
+      segment === '.' ||
+      segment === '..' ||
+      segment.includes('/') ||
+      segment.includes('\\') ||
+      segment.includes('\0')
+    ) {
+      return null;
+    }
+    decoded.push(segment);
+  }
+  return decoded;
+}
+
+function buildTarget(backend: string, segments: string[], search: string): string | null {
+  try {
+    const url = new URL(backend);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    url.pathname = `/api/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`;
+    url.search = search;
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isAgentIngestPath(segments: string[]): boolean {
+  return segments[0] === 'v1' && (segments[1] === 'ingest' || segments[1] === 'devices');
+}
+
+async function proxy(request: NextRequest, path: string[] | undefined) {
+  const segments = decodeSegments(path);
+  if (!segments) return invalidPath();
+
   const backend = resolveBackend();
   if (!backend) return misconfigured();
 
+  const target = buildTarget(backend, segments, request.nextUrl.search);
+  if (!target) return invalidPath();
+
   const isWrite = request.method !== 'GET' && request.method !== 'HEAD';
   const timeoutMs = isWrite ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS;
-  const target = `${backend}/api/${path.join('/')}${request.nextUrl.search}`;
-  const method = request.method;
+
+  const headers = new Headers({ Accept: 'application/json' });
+  if (isAgentIngestPath(segments)) {
+    const authorization = request.headers.get('authorization');
+    if (authorization) headers.set('Authorization', authorization);
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const init: RequestInit = {
-      method,
+      method: request.method,
       signal: controller.signal,
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers,
     };
 
     if (isWrite) {
       const raw = await request.text();
       init.body = raw && raw.length ? raw : '{}';
-      init.headers = {
-        ...init.headers,
-        'Content-Type': 'application/json',
-      };
+      headers.set('Content-Type', 'application/json');
     }
 
     const response = await fetch(target, init);
@@ -88,16 +147,7 @@ async function proxy(request: NextRequest, path: string[]) {
     });
   } catch (error) {
     const aborted = error instanceof Error && error.name === 'AbortError';
-    return NextResponse.json(
-      {
-        ok: false,
-        error: aborted
-          ? `Backend request timed out after ${timeoutMs}ms`
-          : `Cannot reach the SENTRA backend at ${backend}. Start it with: ` +
-            `python -m uvicorn sentinel.api.server:app --port 8787`,
-      },
-      { status: aborted ? 504 : 502, headers: { 'Cache-Control': 'no-store' } },
-    );
+    return unavailable(aborted ? 504 : 502);
   } finally {
     clearTimeout(timer);
   }

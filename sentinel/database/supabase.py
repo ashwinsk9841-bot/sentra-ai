@@ -21,11 +21,15 @@ from ..logger import get_logger
 from .repository import (
     BackendHealth,
     SentinelRepository,
+    cached_device_pk,
+    cached_table_counts,
     chunk_row,
     dump_json,
     frame,
+    invalidate_store_cache,
     load_json,
     new_id,
+    parse_dt,
     severity_for_risk,
     to_iso,
     utcnow,
@@ -62,6 +66,7 @@ class SupabaseRepository(SentinelRepository):
             )
         self.url = url
         self.schema = schema
+        self._cache_key = f"supabase:{url}:{schema}"
         self.chunk_batch = max(1, chunk_batch)
         self._service_key = service_key
         self._client: Any | None = None
@@ -93,10 +98,12 @@ class SupabaseRepository(SentinelRepository):
         return self._client
 
     def _run(self, builder: Any, *, what: str) -> Any:
+        started = time.perf_counter()
         try:
             response = builder.execute()
         except Exception as exc:
             raise DatabaseError(f"Supabase request failed ({what}): {exc}") from exc
+        log.debug("supabase %s %.2fms", what, (time.perf_counter() - started) * 1000)
         error = getattr(response, "error", None)
         if error:
             raise DatabaseError(f"Supabase error ({what}): {error}")
@@ -107,21 +114,27 @@ class SupabaseRepository(SentinelRepository):
 
     def _insert(self, table: str, rows: Sequence[Mapping[str, Any]]) -> Any:
         payload = [dict(r) for r in rows]
-        return self._run(
+        response = self._run(
             self.client.table(table).insert(payload), what=f"insert {table}"
         )
+        invalidate_store_cache(self._cache_key)
+        return response
 
     def _update(self, table: str, values: Mapping[str, Any], **filters: Any) -> Any:
         builder = self.client.table(table).update(dict(values))
         for column, value in filters.items():
             builder = builder.eq(column, value)
-        return self._run(builder, what=f"update {table}")
+        response = self._run(builder, what=f"update {table}")
+        invalidate_store_cache(self._cache_key)
+        return response
 
     def _delete(self, table: str, **filters: Any) -> Any:
         builder = self.client.table(table).delete()
         for column, value in filters.items():
             builder = builder.eq(column, value)
-        return self._run(builder, what=f"delete {table}")
+        response = self._run(builder, what=f"delete {table}")
+        invalidate_store_cache(self._cache_key)
+        return response
 
     def _batched(self, table: str, rows: Sequence[Mapping[str, Any]]) -> int:
         total = 0
@@ -388,10 +401,13 @@ class SupabaseRepository(SentinelRepository):
         return bool(self._data(self._update("devices", values, device_id=device_id)))
 
     def resolve_device_pk(self, device_id: str) -> str | None:
-        rows = self._data(
-            self._run(self._select("devices", "id").eq("device_id", device_id).limit(1), what="device pk")
-        )
-        return rows[0]["id"] if rows else None
+        def lookup() -> str | None:
+            rows = self._data(
+                self._run(self._select("devices", "id").eq("device_id", device_id).limit(1), what="device pk")
+            )
+            return rows[0]["id"] if rows else None
+
+        return cached_device_pk(self._cache_key, device_id, lookup)
 
     def _device_filter(self, builder: Any, device_id: str | None) -> Any:
         """Scope a telemetry filter by the internal ``devices.id`` primary key.
@@ -555,6 +571,7 @@ class SupabaseRepository(SentinelRepository):
                 removed += len(getattr(response, "data", None) or [])
             except DatabaseError as exc:
                 log.warning("Could not prune %s: %s", table, exc)
+        invalidate_store_cache(self._cache_key)
         return removed
 
     # -- logs ------------------------------------------------------------------ #
@@ -985,6 +1002,9 @@ class SupabaseRepository(SentinelRepository):
 
     # -- aggregates ----------------------------------------------------------------- #
     def table_counts(self) -> dict[str, int]:
+        return cached_table_counts(self._cache_key, self._table_counts_uncached)
+
+    def _table_counts_uncached(self) -> dict[str, int]:
         tables = (
             "devices",
             "system_metrics",
@@ -1009,6 +1029,40 @@ class SupabaseRepository(SentinelRepository):
             except DatabaseError:
                 counts[table] = 0
         return counts
+
+    def system_metrics_summary(
+        self,
+        *,
+        device_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 200000,
+    ) -> dict[str, Any] | None:
+        def builder(*, count: bool = False) -> Any:
+            if count:
+                query = self.client.table("system_metrics").select("ts", count="exact")
+            else:
+                query = self._select("system_metrics", "ts")
+            if device_id:
+                query = self._device_filter(query, device_id)
+            if since is not None:
+                query = query.gte("ts", to_iso(since))
+            return query
+
+        try:
+            response = self._run(builder(count=True).limit(1), what="system metrics count")
+            total = int(getattr(response, "count", 0) or 0)
+            bounded = min(max(1, int(limit)), total)
+            if bounded == 0:
+                return {"received": 0, "first_ts": None, "last_ts": None}
+            first_rows = self._data(self._run(builder().order("ts", desc=False).limit(1), what="first system metric"))
+            last_rows = self._data(self._run(builder().order("ts", desc=True).limit(1), what="last system metric"))
+            return {
+                "received": bounded,
+                "first_ts": parse_dt(first_rows[0].get("ts")) if first_rows else None,
+                "last_ts": parse_dt(last_rows[0].get("ts")) if last_rows else None,
+            }
+        except DatabaseError:
+            return None
 
 
 __all__ = ["SupabaseRepository"]

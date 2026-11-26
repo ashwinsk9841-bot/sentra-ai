@@ -11,6 +11,7 @@ No page in the UI talks to the database directly.
 from __future__ import annotations
 
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
@@ -29,6 +30,20 @@ from ..rag.pipeline import RagPipeline
 log = get_logger("services.monitoring")
 
 __all__ = ["MonitoringService"]
+
+
+_device_context: ContextVar[dict[str, dict[str, Any] | None] | None] = ContextVar(
+    "sentinel_device_context", default=None
+)
+
+
+def bind_device_context() -> tuple[Any, dict[str, dict[str, Any] | None]]:
+    cache: dict[str, dict[str, Any] | None] = {}
+    return _device_context.set(cache), cache
+
+
+def reset_device_context(token: Any) -> None:
+    _device_context.reset(token)
 
 
 def _utcnow() -> datetime:
@@ -106,12 +121,18 @@ class MonitoringService:
         return self.repo.list_devices()
 
     def device(self, device_id: str | None) -> dict[str, Any] | None:
+        cache = _device_context.get()
+        key = str(device_id or "")
+        if cache is not None and key in cache:
+            return cache[key]
         if not device_id:
             frame = self.devices()
-            if frame.empty:
-                return None
-            return frame.iloc[0].to_dict()
-        return self.repo.get_device(device_id)
+            value = None if frame.empty else frame.iloc[0].to_dict()
+        else:
+            value = self.repo.get_device(device_id)
+        if cache is not None:
+            cache[key] = value
+        return value
 
     def resolve_device_id(self, device_id: str | None) -> str | None:
         """Accept a name or an id and return the public device id."""
@@ -261,7 +282,7 @@ class MonitoringService:
         anomalies = self.anomalies(target, window="24h", limit=200)
         risk = self.risk_events(target, window="24h", limit=2000)
         logs = self.logs(target, window="6h", levels=["ERROR", "CRITICAL"], limit=200)
-        processes = self.process_snapshots(target, limit=10)
+        processes = self.process_snapshots(target, limit=500)
         network = self.network_metrics(target, window=window, limit=2000)
 
         current_risk = int(risk.iloc[-1]["risk_score"]) if not risk.empty else int(
@@ -315,7 +336,7 @@ class MonitoringService:
                 "alerts_resolved": _count(alerts, "status", "RESOLVED"),
                 "anomalies": int(len(anomalies)),
                 "errors": _count(logs, "level", "ERROR") + _count(logs, "level", "CRITICAL"),
-                "processes": int(len(self.process_snapshots(target, limit=500))),
+                "processes": int(len(processes)),
             },
             "severity_breakdown": _severity_counts(anomalies),
             "recent_alerts": _head(alerts, 8),
