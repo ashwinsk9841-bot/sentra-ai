@@ -14,29 +14,29 @@ You open one URL. Nothing else is required of the user.
 ## Architecture
 
 The browser never talks to the backend directly, and never sees a backend
-hostname, port, or secret. That is what makes this a single-URL product rather
-than two half-products.
+hostname, port, or secret. The production target is one container, one public
+port, one URL.
 
 ```
   browser
-     |  https://<your-vercel-domain>
+     |  https://<your-domain>
      v
-  Next.js 14  (Vercel)
-     |  - renders the 14 product routes
-     |  - /api/* route handler  ->  SENTRA_API_URL (server-side)
+  Next.js 14  (public $PORT)
+     |  - renders the product routes
+     |  - /api/* route handler  ->  SENTRA_API_URL (server-side, internal)
      v
-  FastAPI  (Render / Railway / Fly)
+  FastAPI (0.0.0.0:$SENTRA_API_PORT, internal only)
      |  MonitoringService, AnalyticsService, AgentService,
      |  NotificationService, RAG + investigator
      v
-  Supabase  (Postgres)        telemetry, anomalies, alerts, risk, documents
-     |
-     local fallback: SQLite + Chroma under ./data
+  Supabase (Postgres) or local SQLite/Chroma fallback under data dir
 ```
 
 The proxy lives at `frontend/src/app/api/[...path]/route.ts`. It is the only
-network egress from the frontend, and `SENTRA_API_URL` is read server-side so
-it is never bundled into client JavaScript.
+network egress from the frontend, validates path segments, allowlists
+`Authorization` forwarding for agent ingest routes, and returns generic
+backend-unavailable errors. `SENTRA_API_URL` is read server-side only; in the
+integrated container it is set internally by `scripts/docker_start.py`.
 
 Because the browser is same-origin, **CORS is not required and is off by
 default**. Set `SENTRA_CORS_ORIGINS` only if you want to call the API directly
@@ -128,36 +128,37 @@ enabled on all telemetry tables.
 The repository builds into a **single container** that runs both processes:
 
 ```
-browser -> https://sentra-ai.onrender.com/     ONE public port
-            |- /          -> Next.js 14      (the UI)
-            `- /api/*     -> FastAPI         (internal port 8000, loopback)
-                             -> Supabase
+browser -> https://<your-render-domain>/      ONE public port
+            |- /          -> Next.js 14      (public $PORT)
+            `- /api/*     -> FastAPI         (internal :8000, 0.0.0.0 in-container)
+                             -> Supabase / local fallback
 ```
 
-`render.yaml` is a ready blueprint for it:
+**Exact Render steps**
 
-```bash
-render blueprint launch
-```
+1. Push this repo to GitHub.
+2. In Render, create a **Blueprint** from the repo, or create a **Web Service**.
+3. Use these exact settings:
+   - Environment: **Docker**
+   - Dockerfile path: `./Dockerfile`
+   - Docker build context: `.`
+   - Build command: *leave empty*
+   - Start command: *leave empty*
+   - Health check path: `/api/ready` (/api/live is the lightweight container probe)
+   - Instance count: `1`
+4. Add a persistent disk mounted at `/var/data` (1GB+).
+5. Set environment variables. `render.yaml` includes non-secret defaults; set secrets in Render:
+   - `SUPABASE_URL` / `SUPABASE_KEY` / `SUPABASE_SERVICE_KEY` (recommended production)
+   - `AGENT_INGEST_KEY` (blueprint generates one; keep it secret)
+   - `LLM_API_KEY` / `EMBEDDING_API_KEY` (optional)
+   - Keep `DEMO_MODE=false`, `ENABLE_LOCAL_STORE=true`, `MONITORING_INTERVAL=5`
+6. Deploy. Verify `https://<your-render-domain>/api/ready` and `https://<your-render-domain>/api/live`.
 
-Choose **Web Service**, and:
+Render publishes only `$PORT`. FastAPI remains bound to `0.0.0.0` inside the
+container but is not published as a second public port. The browser stays
+same-origin; `SENTRA_API_URL` is set internally by the container.
 
-| Setting | Value |
-| --- | --- |
-| Environment | Docker |
-| Dockerfile path | `./Dockerfile` |
-| Docker context | `.` |
-| Build command | *leave empty* - the Dockerfile builds |
-| Start command | *leave empty* - the image `CMD` starts it |
-| Health check path | `/api/health` |
-| Instance count | 1 |
-
-Render builds the image and publishes only the port named by `$PORT`. FastAPI
-binds an internal port that is never exposed, and the browser stays same-origin,
-so no backend hostname, port or secret reaches the client.
-
-Scaling: run a single instance, because the service graph is process-local
-(scikit-learn models and the Chroma client). Scale with instances, not workers.
+Scaling: run a single instance. The service graph is process-local.
 
 Build and run the same image locally:
 
@@ -167,44 +168,65 @@ docker run --rm -p 10000:10000 --env-file .env -e PORT=10000 sentra-ai
 # open http://localhost:10000
 ```
 
+### 3. Deploy to Railway (one service, one URL)
+
+`railway.json` is included for Docker-based deployment.
+
+**Exact Railway steps**
+
+1. Push this repo to GitHub and create a Railway project from the repo.
+2. Railway should detect `railway.json` / Dockerfile. Confirm:
+   - Builder: Dockerfile
+   - Healthcheck path: `/api/ready`
+   - Healthcheck timeout: `300`
+   - Replicas: `1`
+   - Draining seconds: `30`
+3. Add a **Volume** and mount it to your data path (for example `/var/data`).
+   Set `SENTINEL_DATA_DIR` to that mount path. Do not hardcode a required mount
+   path in config; use the path you configure in Railway.
+4. Set variables:
+   - `SUPABASE_URL`, `SUPABASE_KEY`, `SUPABASE_SERVICE_KEY` as needed
+   - `AGENT_INGEST_KEY` (secret)
+   - Optional: `LLM_API_KEY`, `EMBEDDING_API_KEY`
+   - `DEMO_MODE=false`, `ENABLE_LOCAL_STORE=true`, `MONITORING_INTERVAL=5`
+   - Do not set `SENTRA_API_URL` for integrated deployment; it is set internally.
+5. Deploy and verify `https://<your-railway-domain>/api/ready` and `https://<your-railway-domain>/api/live`.
+
+### 4. Split frontend and backend (optional)
+
 Deploying the two processes to separate hosts also still works: run
 `uvicorn sentinel.api.server:app --host 0.0.0.0 --port $PORT` for the backend and
-set the frontend's `SENTRA_API_URL` to that origin. See section 3.
+set the frontend's `SENTRA_API_URL` to that origin.
 
-### 3. Split frontend and backend (optional)
-
-If you prefer two services, deploy the backend on Render/Railway/Fly:
-
-```bash
-uvicorn sentinel.api.server:app --host 0.0.0.0 --port $PORT
-```
-
-and the frontend on Vercel. `vercel.json` builds `frontend/` for you, so no
-project settings need changing. Then set one variable:
+For Vercel, use split deployment only (frontend on Vercel, backend on
+Render/Railway/Fly). `vercel.json` builds `frontend/`, but Vercel cannot run the
+FastAPI process in this single-container model.
 
 | Variable | Value |
 | --- | --- |
-| `SENTRA_API_URL` | the backend origin, e.g. `https://sentra-api.onrender.com` |
+| `SENTRA_API_URL` | backend origin, e.g. `https://sentra-api.onrender.com` |
 
-`SENTRA_API_URL` is **required** in production and is read **server-side only** -
-it is never `NEXT_PUBLIC_`, so it is never inlined into the browser bundle. The
-proxy returns a clear 500 naming the variable rather than silently falling back
-to localhost, so a misconfigured deploy fails visibly instead of appearing
-healthy.
+`SENTRA_API_URL` is **required** in production split deployments and is read
+**server-side only** - never `NEXT_PUBLIC_`. The proxy returns a clear 500 if it
+is missing.
 
 Health probe: `GET /health` returns `{"ok":true,"status":"healthy","store":...}`.
 
-### 4. Connect a device
+### 5. Connect a device
 
 Devices are authorised explicitly through a pairing code; there is no stealth
 enrolment path. Generate a code in the dashboard, then on the monitored host:
 
 ```bash
-export AGENT_INGEST_URL=https://sentra-api.onrender.com
+# Integrated single-service deployment:
+export AGENT_INGEST_URL=https://<your-domain>/api/v1
 export AGENT_INGEST_KEY=<key>
 python -m sentinel.agent --register --pairing-code <CODE> --name "web-01"
 python -m sentinel.agent --log-file app=/var/log/app.log
 ```
+
+For a split backend deployment, use the backend origin directly as
+`AGENT_INGEST_URL` (the agent appends `/ingest`/device paths as needed).
 
 The agent collects system metrics, process snapshots and the log files you
 explicitly name. It deliberately does **not** capture full command lines, which
@@ -237,7 +259,9 @@ All responses share one envelope:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | Service and store status |
+| GET | `/api/health` | Service and store diagnostics |
+| GET | `/api/live` | Lightweight liveness probe |
+| GET | `/api/ready` | Dependency readiness probe |
 | GET | `/api/devices` | Authorised devices |
 | GET | `/api/metrics` | Metric series |
 | GET | `/api/monitoring` | Dashboard bundle |
@@ -299,3 +323,5 @@ tests/         config, API contract, schema contract
 `app.py`, `app_pages/`, `ai/`, `ml/`, `pages/`, `rag/` and `ui/` are the
 original Streamlit implementation. It is preserved and still runnable, but it
 is not the production interface.
+#   s e n t r a - a i  
+ 
