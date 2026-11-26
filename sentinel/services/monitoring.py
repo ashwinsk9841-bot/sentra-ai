@@ -10,6 +10,8 @@ No page in the UI talks to the database directly.
 
 from __future__ import annotations
 
+import base64
+import json
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -30,6 +32,30 @@ from ..rag.pipeline import RagPipeline
 log = get_logger("services.monitoring")
 
 __all__ = ["MonitoringService"]
+
+
+def _jwt_role(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        payload = value.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except Exception:
+        return None
+    role = claims.get("role") if isinstance(claims, dict) else None
+    return str(role) if role is not None else None
+
+
+def _service_key_check(value: str | None) -> tuple[bool, str]:
+    if not value:
+        return False, "SUPABASE_SERVICE_KEY is not set"
+    role = _jwt_role(value)
+    if role is None:
+        return True, "service key configured; role could not be read from the value"
+    if role != "service_role":
+        return False, f"SUPABASE_SERVICE_KEY has role {role}; expected service_role"
+    return True, "service_role key configured"
 
 
 _device_context: ContextVar[dict[str, dict[str, Any] | None] | None] = ContextVar(
@@ -356,14 +382,26 @@ class MonitoringService:
         from ..database import repository_health
 
         backend = self.repo.health()
+        database_detail = backend.detail or backend.name
+        if backend.error:
+            database_detail = f"{database_detail}: {backend.error}"
         checks: list[dict[str, Any]] = [
             {
                 "name": "Database",
                 "ok": backend.connected,
-                "detail": backend.detail or backend.name,
+                "detail": database_detail[:500],
                 "latency_ms": backend.latency_ms,
             }
         ]
+        if self.settings.supabase_configured:
+            service_ok, service_detail = _service_key_check(self.settings.supabase_service_key)
+            checks.append(
+                {
+                    "name": "Supabase service role",
+                    "ok": service_ok,
+                    "detail": service_detail,
+                }
+            )
         rag_stats = self.rag.stats()
         checks.append(
             {

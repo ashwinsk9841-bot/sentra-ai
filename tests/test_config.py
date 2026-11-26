@@ -92,3 +92,30 @@ def test_env_example_produces_no_configuration_problems(
         assert settings.primary_backend == "local-sqlite"
     finally:
         reload_settings()
+
+
+def test_supabase_requires_service_role_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sentinel.config import build_settings
+
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnop.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.delenv("SUPABASE_SERVICE_KEY", raising=False)
+    settings = build_settings()
+    problems = settings.validate_runtime()
+    assert any("SUPABASE_SERVICE_KEY" in str(problem) for problem in problems)
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [("anon", False), ("service_role", True)],
+)
+def test_service_key_role_is_verified_from_jwt(role: str, expected: bool) -> None:
+    import base64
+    import json
+
+    from sentinel.services.monitoring import _service_key_check
+
+    payload = base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=")
+    ok, detail = _service_key_check(f"header.{payload}.signature")
+    assert ok is expected
+    assert role in detail

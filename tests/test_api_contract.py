@@ -196,11 +196,19 @@ def test_ready_is_503_when_health_data_is_degraded(
 
 def test_ready_is_200_when_health_data_is_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        server_module, "get_health", lambda qs, body: {"health": {"ok": True}}
+        server_module,
+        "get_health",
+        lambda qs, body: {
+            "health": {
+                "ok": True,
+                "checks": [{"name": "Database", "ok": True, "detail": "db ok"}],
+            }
+        },
     )
     response = TestClient(create_app()).get("/api/ready")
     assert response.status_code == 200
     assert response.json()["ok"] is True
+    assert response.json()["data"]["checks"][0]["detail"] == "db ok"
 
 
 def test_ready_handles_health_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -367,6 +367,18 @@ def create_app() -> FastAPI:
         detail: dict[str, Any] = {"status": "ready" if ready else "not_ready", "healthy": ready}
         if isinstance(health, dict) and "checked_at" in health:
             detail["checked_at"] = health["checked_at"]
+        if isinstance(health, dict):
+            checks = health.get("checks")
+            if isinstance(checks, list):
+                detail["checks"] = [
+                    {
+                        "name": str(check.get("name") or "check"),
+                        "ok": bool(check.get("ok")),
+                        "detail": str(check.get("detail") or "")[:500],
+                    }
+                    for check in checks
+                    if isinstance(check, dict)
+                ]
         if ready:
             return JSONResponse({"ok": True, "data": detail}, status_code=200)
         return JSONResponse(

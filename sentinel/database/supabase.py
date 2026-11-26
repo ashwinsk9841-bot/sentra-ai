@@ -44,6 +44,25 @@ JSON_COLUMNS = ("meta", "raw", "attributes", "evidence", "features", "model_scor
 #: Nothing can match it, so a filter stays scoped instead of returning all rows.
 _UNKNOWN_DEVICE_PK = "00000000-0000-0000-0000-000000000000"
 
+REQUIRED_TABLES = (
+    "users",
+    "devices",
+    "pairing_codes",
+    "agents",
+    "system_metrics",
+    "network_metrics",
+    "process_snapshots",
+    "logs",
+    "anomalies",
+    "alerts",
+    "risk_events",
+    "documents",
+    "document_chunks",
+    "rag_queries",
+    "ai_investigations",
+    "system_events",
+)
+
 
 class SupabaseRepository(SentinelRepository):
     """Postgres-backed repository with identical semantics to the local store."""
@@ -163,17 +182,25 @@ class SupabaseRepository(SentinelRepository):
 
     # -- lifecycle ---------------------------------------------------------- #
     def initialise(self) -> None:
-        """Supabase schema is applied via ``database/schema.sql`` in the SQL editor.
-
-        This method verifies connectivity and the presence of the core tables so
-        misconfiguration surfaces immediately with a clear message.
-        """
+        """Verify that the connected Supabase project exposes the full schema."""
         if self._schema_ready:
             return
-        self.health()
-        probe = self._run(self._select("devices", "id").limit(1), what="probe devices")
-        if probe is None:  # pragma: no cover - defensive
-            raise DatabaseError("Supabase probe returned no response.")
+        failures: list[str] = []
+        first_error: DatabaseError | None = None
+        for table in REQUIRED_TABLES:
+            try:
+                self._run(self._select(table, "*").limit(1), what=f"schema probe {table}")
+            except DatabaseError as exc:
+                if first_error is None:
+                    first_error = exc
+                failures.append(f"{table}: {exc}")
+        if failures:
+            raise DatabaseError(
+                "Supabase schema is not ready. Apply "
+                "sentinel/database/migrations/001_supabase_core.sql in the project referenced by "
+                "SUPABASE_URL, confirm SUPABASE_SERVICE_KEY is the service_role key, then run "
+                "notify pgrst, 'reload schema'. Problems: " + "; ".join(failures)
+            ) from first_error
         self._schema_ready = True
 
     def health(self) -> BackendHealth:

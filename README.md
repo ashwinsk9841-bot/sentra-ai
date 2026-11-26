@@ -114,9 +114,15 @@ are simply not model-generated. Set `LLM_API_KEY` to enable model-backed answers
 ### 1. Supabase
 
 1. Create a project.
-2. Run `sentinel/database/schema.sql` in the SQL editor. It creates 16 tables,
-   indexes, triggers, row level security policies and a `device_posture` view.
+2. Run `sentinel/database/schema.sql` for a fresh project, or apply
+   `sentinel/database/migrations/001_supabase_core.sql` to repair an existing
+   deployment. Both create the 16 tables, indexes, triggers, row level security
+   policies and the `device_posture` view without dropping data. The migration
+   also grants the service role explicitly and reloads the PostgREST cache.
 3. Copy the project URL, anon key and service-role key.
+4. Set `SUPABASE_URL`, `SUPABASE_KEY` (anon) and `SUPABASE_SERVICE_KEY`
+   (service_role) on the backend host. `/api/ready` reports the service-role
+   check and the real database error if the schema probe fails.
 
 `sentinel/database/schema.sql` is validated against the Python repository by
 `tests/test_schema_contract.py`, which checks every table, every written column,

@@ -201,3 +201,22 @@ def test_schema_does_not_store_process_command_lines() -> None:
     body = schema_bodies()["process_snapshots"]
     assert "cmdline" not in body.lower()
     assert "command" not in body.lower()
+
+
+def test_repair_migration_is_idempotent_and_covers_every_table() -> None:
+    from sentinel.database.supabase import REQUIRED_TABLES
+
+    migration = REPO / "sentinel" / "database" / "migrations" / "001_supabase_core.sql"
+    sql = migration.read_text(encoding="utf-8")
+    tables = {
+        match.group(1).lower()
+        for match in re.finditer(
+            r"create\s+table\s+if\s+not\s+exists\s+public\.(\w+)", sql, re.IGNORECASE
+        )
+    }
+    assert tables == set(schema_columns())
+    assert set(REQUIRED_TABLES) == set(schema_columns())
+    lowered = sql.lower()
+    assert "drop table" not in lowered
+    assert "truncate" not in lowered
+    assert "notify pgrst, 'reload schema';" in lowered

@@ -343,6 +343,13 @@ class Settings:
                     hint="Set SUPABASE_KEY (anon key) or unset SUPABASE_URL to use the local store.",
                 )
             )
+        if self.supabase_configured and not self.supabase_service_key:
+            problems.append(
+                ConfigurationError(
+                    "SUPABASE_SERVICE_KEY is not set.",
+                    hint="Set SUPABASE_SERVICE_KEY to the service_role key for production writes.",
+                )
+            )
         if self.chunk_overlap >= self.chunk_size:
             problems.append(
                 ConfigurationError(
