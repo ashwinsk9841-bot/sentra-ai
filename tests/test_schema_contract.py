@@ -187,7 +187,7 @@ def test_rls_is_enabled_on_every_telemetry_table() -> None:
     }
 
     expected = {
-        "devices", "agents", "system_metrics", "network_metrics",
+        "devices", "device_owners", "agents", "system_metrics", "network_metrics",
         "process_snapshots", "logs", "anomalies", "alerts", "risk_events",
         "documents", "document_chunks", "rag_queries", "ai_investigations",
         "system_events", "pairing_codes", "users",
@@ -214,9 +214,52 @@ def test_repair_migration_is_idempotent_and_covers_every_table() -> None:
             r"create\s+table\s+if\s+not\s+exists\s+public\.(\w+)", sql, re.IGNORECASE
         )
     }
-    assert tables == set(schema_columns())
+    assert tables | {"device_owners"} == set(schema_columns())
     assert set(REQUIRED_TABLES) == set(schema_columns())
     lowered = sql.lower()
     assert "drop table" not in lowered
     assert "truncate" not in lowered
     assert "notify pgrst, 'reload schema';" in lowered
+
+
+def test_rls_hardening_migration_replaces_permissive_policies() -> None:
+    migration = REPO / "sentinel" / "database" / "migrations" / "002_rls_hardening.sql"
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert "create policy sentinel_authenticated_all" not in sql
+    assert "using (true)" not in sql
+    assert "with check (true)" not in sql
+    assert "create or replace function public.is_admin()" in sql
+    assert "create or replace function public.can_access_device" in sql
+    assert "for select to authenticated using (public.can_access_device(" in sql
+    assert "for select to authenticated using (public.is_admin())" in sql
+    assert "revoke all privileges on table public.%i from public, anon, authenticated" in sql
+    assert "grant select on table public.%i to authenticated" in sql
+    assert "grant all privileges on table public.%i to service_role" in sql
+    assert "revoke insert, update, delete" not in sql
+    assert "alter view public.device_posture set (security_invoker = true)" in sql
+
+
+def test_rls_hardening_migration_is_static_safe_and_idempotent() -> None:
+    migration = REPO / "sentinel" / "database" / "migrations" / "002_rls_hardening.sql"
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert sql.count("$$") % 2 == 0
+    assert "create table if not exists public.device_owners" in sql
+    assert "create index if not exists idx_device_owners_user" in sql
+    assert "drop policy if exists" in sql
+    assert "drop table" not in sql
+    assert "truncate" not in sql
+    assert "delete from" not in sql
+    assert "notify pgrst, 'reload schema';" in sql
+
+
+def test_rls_verification_queries_cover_authorized_unauthorized_and_privileges() -> None:
+    verification = REPO / "sentinel" / "database" / "migrations" / "002_rls_verification.sql"
+    sql = verification.read_text(encoding="utf-8").lower()
+    assert "set local role authenticated" in sql
+    assert "set local role anon" in sql
+    assert "set local role service_role" in sql
+    assert "grantee in ('public', 'anon', 'authenticated')" in sql
+    assert "grantee = 'service_role'" in sql
+    assert "from public.device_owners o" in sql
+    assert "<authorized-auth-user-uuid>" in sql
+    assert "<unauthorized-auth-user-uuid>" in sql

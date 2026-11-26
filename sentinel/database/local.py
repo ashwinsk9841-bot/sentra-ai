@@ -91,6 +91,14 @@ CREATE TABLE IF NOT EXISTS devices (
     updated_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS device_owners (
+    device_pk  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (device_pk, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS agents (
     id                   TEXT PRIMARY KEY,
     device_pk            TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,

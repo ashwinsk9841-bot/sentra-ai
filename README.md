@@ -114,11 +114,13 @@ are simply not model-generated. Set `LLM_API_KEY` to enable model-backed answers
 ### 1. Supabase
 
 1. Create a project.
-2. Run `sentinel/database/schema.sql` for a fresh project, or apply
-   `sentinel/database/migrations/001_supabase_core.sql` to repair an existing
-   deployment. Both create the 16 tables, indexes, triggers, row level security
-   policies and the `device_posture` view without dropping data. The migration
-   also grants the service role explicitly and reloads the PostgREST cache.
+2. Run `sentinel/database/schema.sql` for a fresh project. For an existing
+   deployment, apply `sentinel/database/migrations/001_supabase_core.sql` and
+   then `sentinel/database/migrations/002_rls_hardening.sql`. The RLS migration
+   replaces the permissive `authenticated ALL USING (true)` policies with
+   self/device/admin-scoped SELECT policies and adds `public.device_owners`.
+   Use `002_rls_verification.sql` to prove authorized, unauthorized, anon and
+   service-role access after applying it.
 3. Copy the project URL, anon key and service-role key.
 4. Set `SUPABASE_URL`, `SUPABASE_KEY` (anon) and `SUPABASE_SERVICE_KEY`
    (service_role) on the backend host. `/api/ready` reports the service-role

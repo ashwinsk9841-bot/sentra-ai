@@ -47,6 +47,7 @@ _UNKNOWN_DEVICE_PK = "00000000-0000-0000-0000-000000000000"
 REQUIRED_TABLES = (
     "users",
     "devices",
+    "device_owners",
     "pairing_codes",
     "agents",
     "system_metrics",
