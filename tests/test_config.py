@@ -172,3 +172,165 @@ def test_build_settings_normalizes_supabase_url(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("SUPABASE_KEY", "anon-key")
     settings = build_settings()
     assert settings.supabase_url == "https://abcdefghijklmnop.supabase.co"
+
+
+@pytest.fixture
+def isolated_storage_env(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> object:
+    monkeypatch.setenv("SENTINEL_DOTENV_LOADED", "1")
+    for name in (
+        "SENTINEL_DATA_DIR",
+        "SUPABASE_URL",
+        "SUPABASE_KEY",
+        "SUPABASE_ANON_KEY",
+        "SUPABASE_SERVICE_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return tmp_path
+
+
+def test_writable_data_dir_is_used_without_fallback(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+
+    data_dir = Path(str(isolated_storage_env)) / "data"
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(data_dir))
+    settings = build_settings()
+    assert settings.data_dir == data_dir
+    assert settings.ephemeral_data is False
+    assert data_dir.is_dir()
+
+
+def test_unwritable_data_dir_uses_ephemeral_storage_with_supabase(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+
+    blocked = Path(str(isolated_storage_env)) / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(blocked))
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnop.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setattr(
+        "sentinel.config.tempfile.gettempdir", lambda: str(isolated_storage_env)
+    )
+    settings = build_settings()
+    assert settings.data_dir != blocked
+    assert settings.data_dir.parent == Path(str(isolated_storage_env))
+    assert settings.data_dir.name.startswith("sentra-ai-")
+    assert settings.data_dir.is_dir()
+    assert settings.ephemeral_data is True
+    assert not any(
+        "Ephemeral local storage" in str(problem) for problem in settings.validate_runtime()
+    )
+    row = next(item for item in settings.public_summary() if item["Setting"] == "Local storage")
+    assert row["Value"] == "ephemeral"
+    assert row["Status"] == "OK"
+
+
+def test_unwritable_data_dir_with_existing_data_fails_closed(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+    from sentinel.exceptions import ConfigurationError
+
+    blocked = Path(str(isolated_storage_env)) / "blocked"
+    blocked.mkdir()
+    (blocked / "sentinel_local.db").write_text("existing data", encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(blocked))
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnop.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setattr("sentinel.config._is_writable_dir", lambda path: False)
+    with pytest.raises(ConfigurationError, match="may contain data"):
+        build_settings()
+
+
+def test_unreadable_data_dir_fails_closed(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+    from sentinel.exceptions import ConfigurationError
+
+    blocked = Path(str(isolated_storage_env)) / "blocked"
+    blocked.mkdir()
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(blocked))
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnop.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setattr("sentinel.config._is_writable_dir", lambda path: False)
+
+    def denied(path: Path) -> object:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    with pytest.raises(ConfigurationError, match="may contain data"):
+        build_settings()
+
+
+def test_unwritable_data_dir_without_supabase_fails_closed(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+    from sentinel.exceptions import ConfigurationError
+
+    blocked = Path(str(isolated_storage_env)) / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(blocked))
+    with pytest.raises(ConfigurationError, match="not writable"):
+        build_settings()
+
+
+def test_health_reports_ephemeral_local_storage(
+    isolated_storage_env: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from sentinel.config import build_settings
+    from sentinel.database.repository import BackendHealth
+    from sentinel.services import monitoring
+
+    blocked = Path(str(isolated_storage_env)) / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(blocked))
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnop.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon-key")
+    monkeypatch.setattr(
+        "sentinel.config.tempfile.gettempdir", lambda: str(isolated_storage_env)
+    )
+    settings = build_settings()
+
+    class Repo:
+        def health(self) -> BackendHealth:
+            return BackendHealth(name="supabase", connected=True, detail="reachable")
+
+        def table_counts(self) -> dict[str, int]:
+            return {}
+
+    class Rag:
+        def stats(self) -> dict[str, object]:
+            return {
+                "vector_store": {"backend": "numpy", "vectors": 0},
+                "embedder": {"provider": "local", "dimension": 384},
+            }
+
+    monkeypatch.setattr(
+        "sentinel.ai.llm.llm_health",
+        lambda settings: {"connected": False, "detail": "disabled"},
+    )
+    monkeypatch.setattr("sentinel.database.repository_health", lambda settings: {})
+    service = monitoring.MonitoringService.__new__(monitoring.MonitoringService)
+    service.settings = settings
+    service.repo = Repo()
+    service.rag = Rag()
+    check = next(item for item in service.health()["checks"] if item["name"] == "Local storage")
+    assert check["ok"] is True
+    assert check["detail"].startswith("ephemeral")

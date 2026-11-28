@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -172,6 +173,61 @@ def sanitize(value: Any) -> str | None:
     return text or None
 
 
+_EPHEMERAL_PROBE = ".sentra-write-test"
+_DATA_MARKERS = ("sentinel_local.db", "vectors", "uploads", "models")
+
+
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / _EPHEMERAL_PROBE
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _has_existing_data(path: Path) -> bool:
+    try:
+        if any((path / marker).exists() for marker in _DATA_MARKERS):
+            return True
+        return any(item.name != _EPHEMERAL_PROBE for item in path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def _ephemeral_data_dir() -> Path:
+    path = Path(tempfile.mkdtemp(prefix="sentra-ai-"))
+    if not _is_writable_dir(path):
+        raise ConfigurationError(
+            "Could not create a writable ephemeral data directory.",
+            hint="Check that the system temp directory is writable.",
+        )
+    return path
+
+
+def _resolve_data_dir(
+    configured: Any, default: Path, *, supabase_configured: bool
+) -> tuple[Path, bool]:
+    candidate = Path(configured or default).expanduser()
+    if _is_writable_dir(candidate):
+        return candidate, False
+    if _has_existing_data(candidate):
+        raise ConfigurationError(
+            f"Data directory {candidate} is not writable and may contain data.",
+            hint="Fix its ownership or mount, or point SENTINEL_DATA_DIR at a writable directory.",
+        )
+    if not supabase_configured:
+        raise ConfigurationError(
+            f"Data directory {candidate} is not writable.",
+            hint="Set SENTINEL_DATA_DIR to a writable directory, or configure Supabase persistence.",
+        )
+    return _ephemeral_data_dir(), True
+
+
 # --------------------------------------------------------------------------- #
 # Secret / env lookup
 # --------------------------------------------------------------------------- #
@@ -292,6 +348,7 @@ class Settings:
 
     # -- Storage / paths ----------------------------------------------------- #
     data_dir: Path = field(default_factory=lambda: REPO_ROOT / "data")
+    ephemeral_data: bool = False
     device_id: str | None = None
 
     # -- Feature flags ------------------------------------------------------- #
@@ -405,6 +462,13 @@ class Settings:
                     ),
                 )
             )
+        if self.ephemeral_data and not self.supabase_configured:
+            problems.append(
+                ConfigurationError(
+                    "Ephemeral local storage requires Supabase persistence.",
+                    hint="Configure SUPABASE_URL and SUPABASE_KEY, or set SENTINEL_DATA_DIR to a writable directory.",
+                )
+            )
         return problems
 
     def public_summary(self) -> list[dict[str, str]]:
@@ -425,6 +489,11 @@ class Settings:
             {"Setting": "Embedding provider", "Value": self.embeddings_provider, "Status": _ok(True)},
             {"Setting": "AI provider", "Value": self.llm_provider, "Status": _ok(self.llm_configured)},
             {"Setting": "Database backend", "Value": self.primary_backend, "Status": _ok(True)},
+            {
+                "Setting": "Local storage",
+                "Value": "ephemeral" if self.ephemeral_data else "persistent",
+                "Status": _ok(not self.ephemeral_data or self.supabase_configured),
+            },
             {"Setting": "Agent ingest URL", "Value": _mask(self.agent_ingest_url), "Status": _ok(self.agent_ingest_configured)},
             {"Setting": "DEMO_MODE", "Value": str(self.demo_mode), "Status": "INFO"},
             {"Setting": "Monitoring interval", "Value": f"{self.monitoring_interval}s", "Status": "INFO"},
@@ -451,12 +520,18 @@ def _ok(flag: bool) -> str:
 # --------------------------------------------------------------------------- #
 def build_settings(overrides: Mapping[str, Any] | None = None) -> Settings:
     """Resolve configuration from the environment, applying optional overrides."""
-    data_dir = Path(_lookup("SENTINEL_DATA_DIR") or (REPO_ROOT / "data")).expanduser()
+    supabase_url = sanitize_supabase_url(_lookup("SUPABASE_URL"))
+    supabase_key = _lookup("SUPABASE_KEY") or _lookup("SUPABASE_ANON_KEY")
+    data_dir, ephemeral_data = _resolve_data_dir(
+        _lookup("SENTINEL_DATA_DIR"),
+        REPO_ROOT / "data",
+        supabase_configured=bool(supabase_url and supabase_key),
+    )
     llm_timeout_s = _lookup_float("LLM_TIMEOUT_S", 45.0, low=5.0, high=300.0)
     embedding_timeout_s = _lookup_float("EMBEDDING_TIMEOUT_S", llm_timeout_s, low=5.0, high=300.0)
     settings = Settings(
-        supabase_url=sanitize_supabase_url(_lookup("SUPABASE_URL")),
-        supabase_key=_lookup("SUPABASE_KEY") or _lookup("SUPABASE_ANON_KEY"),
+        supabase_url=supabase_url,
+        supabase_key=supabase_key,
         supabase_service_key=_lookup("SUPABASE_SERVICE_KEY"),
         llm_api_key=_lookup("LLM_API_KEY") or _lookup("OPENAI_API_KEY"),
         llm_base_url=_lookup("LLM_BASE_URL") or "https://api.openai.com/v1",
@@ -483,6 +558,7 @@ def build_settings(overrides: Mapping[str, Any] | None = None) -> Settings:
         rag_top_k=_lookup_int("RAG_TOP_K", 5, low=1, high=50),
         rag_min_score=_lookup_float("RAG_MIN_SCORE", 0.15, low=0.0, high=1.0),
         data_dir=data_dir,
+        ephemeral_data=ephemeral_data,
         device_id=_lookup("SENTINEL_DEVICE_ID"),
         demo_mode=_lookup_bool("DEMO_MODE", False),
         enable_local_store=_lookup_bool("ENABLE_LOCAL_STORE", True),

@@ -393,6 +393,17 @@ class MonitoringService:
                 "latency_ms": backend.latency_ms,
             }
         ]
+        if self.settings.ephemeral_data:
+            storage_detail = f"ephemeral at {self.settings.data_dir}; Supabase is the persistent store"
+        else:
+            storage_detail = f"persistent at {self.settings.data_dir}"
+        checks.append(
+            {
+                "name": "Local storage",
+                "ok": not self.settings.ephemeral_data or self.settings.supabase_configured,
+                "detail": storage_detail[:500],
+            }
+        )
         if self.settings.supabase_configured:
             service_ok, service_detail = _service_key_check(self.settings.supabase_service_key)
             checks.append(
